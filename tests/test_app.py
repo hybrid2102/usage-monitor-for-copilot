@@ -7,14 +7,17 @@ tray rendering, polling interval, and reset notifications.
 """
 from __future__ import annotations
 
+import threading
 import unittest
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from typing import Iterator
 from unittest.mock import MagicMock, patch
 
 from usage_monitor_for_copilot.app import (
     POLL_FAST, RESET_BUFFER, UsageMonitorForCopilot, _align_to_reset,
 )
-from usage_monitor_for_copilot.cache import UpdateResult
+from usage_monitor_for_copilot.cache import UpdateResult, UsageCache
 from usage_monitor_for_copilot.copilot_cli import RefreshResult
 
 
@@ -30,7 +33,8 @@ def _make_app(thresholds: list[float] | None = None) -> UsageMonitorForCopilot:
         thresholds = [80, 95]
     with patch('usage_monitor_for_copilot.app.pystray'), \
          patch('usage_monitor_for_copilot.app.create_icon_image'), \
-         patch('usage_monitor_for_copilot.app.taskbar_uses_light_theme', return_value=False):
+         patch('usage_monitor_for_copilot.app.taskbar_uses_light_theme', return_value=False), \
+         patch('usage_monitor_for_copilot.app.install_tray_activate_handler'):
         app = UsageMonitorForCopilot()
     app.icon = MagicMock()
     # Patches active for the app's lifetime, stopped by _cleanup.  The presence
@@ -89,6 +93,34 @@ def _stop_after_one_pass(app: UsageMonitorForCopilot):
         return False
 
     return polling_throttled
+
+
+@contextmanager
+def _utc_workweek(fields: list[str] | None, now: datetime) -> Iterator[None]:
+    """Pace long quotas by a Mon-Fri 09:00-17:00 schedule in UTC, with the clock at *now*.
+
+    Parameters
+    ----------
+    fields : list[str] or None
+        Value for ``active_schedule_fields``; ``None`` applies the schedule to
+        every quota of a day or longer.
+    now : datetime
+        Timezone-aware instant ``elapsed_pct()`` treats as the current time.
+    """
+    schedule = {day: [(9.0, 17.0)] for day in ('mon', 'tue', 'wed', 'thu', 'fri')}
+
+    def utc_boundary(day: date, hour: float) -> datetime:
+        return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(hours=hour)
+
+    with (
+        patch('usage_monitor_for_copilot.formatting.ACTIVE_SCHEDULE', schedule),
+        patch('usage_monitor_for_copilot.formatting.ACTIVE_SCHEDULE_FIELDS', fields),
+        patch('usage_monitor_for_copilot.formatting._local_date', side_effect=lambda when: when.date()),
+        patch('usage_monitor_for_copilot.formatting._local_boundary', side_effect=utc_boundary),
+        patch('usage_monitor_for_copilot.formatting.datetime', wraps=datetime) as clock,
+    ):
+        clock.now.return_value = now
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +320,26 @@ class TestTimeAwareAlerts(unittest.TestCase):
         self._time_aware_patch.stop()
         self._cmd_patch.stop()
         _cleanup(self.app)
+
+    def test_active_schedule_and_field_filter_control_alert_suppression(self):
+        """A weekly alert uses active time; an excluded field retains wall-clock suppression."""
+        data = {'seven_day': {'utilization': 45.0, 'resets_at': '2026-01-15T10:00:00+00:00'}}
+        with (
+            _utc_workweek(['seven_day'], datetime(2026, 1, 12, 9, tzinfo=timezone.utc)),
+            patch('usage_monitor_for_copilot.app.get_alert_thresholds', return_value=[40]),
+            patch('usage_monitor_for_copilot.app.field_period', return_value=7 * 24 * 3600),
+        ):
+            # 45% is ahead of the 37.5% working time that has passed
+            self.app._check_threshold_alerts(data)
+            self.app.icon.notify.assert_called_once()
+            self.app.icon.notify.reset_mock()
+            self.app._notified_thresholds.clear()
+
+            # Without the schedule 56.5% of the week has passed, so 45% is on pace
+            with patch('usage_monitor_for_copilot.formatting.ACTIVE_SCHEDULE_FIELDS', []):
+                self.app._check_threshold_alerts(data)
+            self.app.icon.notify.assert_not_called()
+            self.assertEqual(self.app._notified_thresholds['seven_day'], 40)
 
     def test_alert_suppressed_when_usage_behind_time(self):
         """No notification when usage (82%) <= elapsed time (90%)."""
@@ -754,6 +806,19 @@ class TestFastPolling(unittest.TestCase):
 
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
+    def test_fast_polling_follows_weekly_without_session_quota(self, _icon, _tooltip):
+        """With five_hour null, rising weekly usage (now the icon's top field) starts fast polls."""
+        self.app._prev_utilization = {'seven_day': 40.0}
+        data = {'five_hour': None, 'seven_day': {'utilization': 45.0, 'resets_at': '2026-11-05T19:00:00+00:00'}}
+        self.app.cache = MagicMock()
+        self.app.cache.update.return_value = UpdateResult(data=data)
+
+        self.app.update()
+
+        self.assertGreater(self.app._fast_polls_remaining, 0)
+
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
+    @patch('usage_monitor_for_copilot.app.create_icon_image')
     def test_fast_polling_decrements(self, _icon, _tooltip):
         """Fast poll counter decrements when usage is stable."""
         self.app._prev_utilization = {'chat': 40.0, 'completions': 10.0}
@@ -794,6 +859,25 @@ class TestRenderTray(unittest.TestCase):
     def tearDown(self):
         _cleanup(self.app)
 
+    def test_active_schedule_drives_tray_marker_and_overage(self):
+        """Both tray bars use scheduled elapsed time, including overage display mode."""
+        self.app._last_response = {
+            'seven_day': {'utilization': 45.0, 'resets_at': '2026-01-15T10:00:00+00:00'},
+            'seven_day_sonnet': {'utilization': 30.0, 'resets_at': '2026-01-15T10:00:00+00:00'},
+        }
+        with (
+            _utc_workweek(None, datetime(2026, 1, 12, 9, tzinfo=timezone.utc)),
+            patch('usage_monitor_for_copilot.app.ICON_FIELDS', ['seven_day:overage', 'seven_day_sonnet']),
+            patch('usage_monitor_for_copilot.app.field_period', return_value=7 * 24 * 3600),
+            patch('usage_monitor_for_copilot.app.create_icon_image') as image,
+            patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip'),
+        ):
+            self.app._render_tray()
+
+        self.assertEqual(image.call_args.kwargs['mode_top'], 'overage')
+        self.assertAlmostEqual(image.call_args.kwargs['time_pct_top'], 37.5)
+        self.assertAlmostEqual(image.call_args.kwargs['time_pct_bottom'], 37.5)
+
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='Usage: 42%')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
     def test_success_renders_icon(self, mock_icon, _tooltip):
@@ -803,6 +887,17 @@ class TestRenderTray(unittest.TestCase):
 
         mock_icon.assert_called_once_with(42.0, 10.0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
         self.assertEqual(self.app.icon.title, 'Usage: 42%')
+
+    @patch('usage_monitor_for_copilot.app.TOOLTIP_MAX_LENGTH', 30)
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='Copilot Usage\n5h: 42%\n7d: 15%')
+    @patch('usage_monitor_for_copilot.app.create_icon_image')
+    def test_tooltip_fitted_to_platform_limit_with_prefix(self, _icon, _tooltip):
+        """The account prefix counts toward the limit, and a line that no longer fits is dropped whole."""
+        self.app._tooltip_prefix = '[work] '
+        self.app._last_response = {'five_hour': {'utilization': 42.0}}
+        self.app._render_tray()
+
+        self.assertEqual(self.app.icon.title, '[work] Copilot Usage\n5h: 42%')
 
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='Error')
     @patch('usage_monitor_for_copilot.app.create_status_image')
@@ -821,6 +916,48 @@ class TestRenderTray(unittest.TestCase):
         self.app._render_tray()
 
         mock_status.assert_called_once_with('C!', False)
+
+    @patch('usage_monitor_for_copilot.app.ICON_FIELDS', ['five_hour', 'seven_day'])
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='stale tooltip')
+    @patch('usage_monitor_for_copilot.app.create_status_image')
+    @patch('usage_monitor_for_copilot.app.create_icon_image')
+    def test_rate_limit_keeps_last_numbers(self, mock_icon, mock_status, mock_tooltip):
+        """A 429 leaves the last successful numbers in the tray, and the tooltip names their time."""
+        last_usage = {'five_hour': {'utilization': 42.0}, 'seven_day': {'utilization': 10.0}}
+        self.app.cache._usage = last_usage
+        self.app.cache._last_success_time = 1234.0
+        self.app._last_response = {'error': 'API request failed (HTTP 429).', 'rate_limited': True}
+
+        self.app._render_tray()
+
+        mock_status.assert_not_called()
+        self.assertEqual(mock_icon.call_args.args[:2], (42.0, 10.0))
+        mock_tooltip.assert_called_once_with(last_usage, stale_since=1234.0)
+        self.assertEqual(self.app.icon.title, 'stale tooltip')
+
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='Error')
+    @patch('usage_monitor_for_copilot.app.create_status_image')
+    def test_rate_limit_without_earlier_data_renders_exclamation(self, mock_status, mock_tooltip):
+        """A 429 before the first successful fetch has no numbers to keep and shows the error."""
+        error = {'error': 'API request failed (HTTP 429).', 'rate_limited': True}
+        self.app._last_response = error
+
+        self.app._render_tray()
+
+        mock_status.assert_called_once_with('!', False)
+        mock_tooltip.assert_called_once_with(error, stale_since=None)
+
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='Error')
+    @patch('usage_monitor_for_copilot.app.create_status_image')
+    def test_other_errors_do_not_keep_last_numbers(self, mock_status, _tooltip):
+        """Only the rate limit keeps the numbers - a connection or server error still shows '!'."""
+        self.app.cache._usage = {'five_hour': {'utilization': 42.0}}
+        self.app.cache._last_success_time = 1234.0
+        self.app._last_response = {'error': 'server down'}
+
+        self.app._render_tray()
+
+        mock_status.assert_called_once_with('!', False)
 
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
@@ -847,22 +984,22 @@ class TestRenderTray(unittest.TestCase):
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
     @patch('usage_monitor_for_copilot.app.ICON_FIELDS', ['unknown_field', 'chat'])
-    def test_icon_fields_missing_from_response_defaults_to_zero(self, mock_icon, _tooltip):
-        """Icon field not present in API response defaults to 0%."""
+    def test_icon_fields_missing_from_response_gives_up_slot(self, mock_icon, _tooltip):
+        """Icon field not present in API response moves the next field up; the empty slot shows 0%."""
         self.app._last_response = {'chat': {'utilization': 42.0}}
         self.app._render_tray()
 
-        mock_icon.assert_called_once_with(0, 42.0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
+        mock_icon.assert_called_once_with(42.0, 0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
 
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
     @patch('usage_monitor_for_copilot.app.ICON_FIELDS', ['premium_interactions', 'chat'])
-    def test_icon_fields_null_in_response_defaults_to_zero(self, mock_icon, _tooltip):
-        """Icon field present but null in API response defaults to 0%."""
+    def test_icon_fields_null_in_response_gives_up_slot(self, mock_icon, _tooltip):
+        """Icon field present but null in API response moves the next field up; the empty slot shows 0%."""
         self.app._last_response = {'chat': {'utilization': 42.0}, 'premium_interactions': None}
         self.app._render_tray()
 
-        mock_icon.assert_called_once_with(0, 42.0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
+        mock_icon.assert_called_once_with(42.0, 0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
 
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
@@ -873,7 +1010,7 @@ class TestRenderTray(unittest.TestCase):
         self.app._last_response = {'chat': {'utilization': 42.0}, 'limits': [{'percent': 12}]}
         self.app._render_tray()
 
-        mock_icon.assert_called_once_with(0, 42.0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
+        mock_icon.assert_called_once_with(42.0, 0, False, mode_top='utilization', mode_bottom='utilization', time_pct_top=None, time_pct_bottom=None)
 
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
@@ -1443,6 +1580,41 @@ class TestMenuActions(unittest.TestCase):
             self.app.on_show_popup()
             mock_thread.assert_not_called()
 
+    def test_open_popup_passes_the_window_cache(self):
+        """Every opening shares the app's window cache, so the popup window outlives it."""
+        self.app._popup_open = True
+        with patch('usage_monitor_for_copilot.app.UsagePopup') as mock_popup, \
+             patch('usage_monitor_for_copilot.app.threading.Thread'):
+            self.app._open_popup()
+
+        mock_popup.assert_called_once_with(self.app, self.app._popup_windows)
+        self.assertFalse(self.app._popup_open)
+
+    def _run_open_refresh(self, *, has_profile: bool, needs_refresh: bool) -> list[str]:
+        """Open the popup, run its background refresh inline and return the cache calls in order."""
+        calls: list[str] = []
+        self.app.cache = MagicMock()
+        self.app.cache.profile = {'account': {}} if has_profile else None
+        self.app.cache.ensure_profile.side_effect = lambda: calls.append('profile')
+        self.app.cache.ensure_prepaid.side_effect = lambda: calls.append('prepaid')
+        self.app._popup_open = True
+        with patch.object(self.app, '_should_refresh_usage', return_value=needs_refresh), \
+             patch.object(self.app, 'update', side_effect=lambda: calls.append('usage')), \
+             patch('usage_monitor_for_copilot.app.UsagePopup'), \
+             patch('usage_monitor_for_copilot.app.threading.Thread') as mock_thread:
+            self.app._open_popup()
+            mock_thread.call_args.kwargs['target']()
+
+        return calls
+
+    def test_open_popup_reads_balance_after_profile_and_usage(self):
+        """The balance needs the organization from the profile and is skipped when the update just read it."""
+        self.assertEqual(self._run_open_refresh(has_profile=False, needs_refresh=True), ['profile', 'usage', 'prepaid'])
+
+    def test_open_popup_reads_balance_with_fresh_usage(self):
+        """Usage still within its cooldown does not keep the balance from being read on opening."""
+        self.assertEqual(self._run_open_refresh(has_profile=True, needs_refresh=False), ['prepaid'])
+
     def test_on_quit_stops_running(self):
         """on_quit() sets running to False and stops the icon."""
         self.app.on_quit()
@@ -1532,11 +1704,25 @@ class TestPollingThrottled(unittest.TestCase):
         with patch.object(self.app, '_is_user_away', return_value=True):
             self.assertTrue(self.app._polling_throttled())
 
-    def test_open_popup_overrides_idle(self):
-        """An open popup keeps the normal cadence however long the machine sat idle."""
+    def test_open_popup_with_present_user_not_throttled(self):
+        """An open popup in front of an active user keeps the normal cadence."""
+        self.app._popup_open = True
+        self.assertFalse(self.app._polling_throttled())
+
+    def test_open_popup_does_not_override_idle(self):
+        """A popup pinned on an unattended machine drops to the away cadence like the tray does."""
         self.app._popup_open = True
         with patch.object(self.app, '_is_user_away', return_value=True):
+            self.assertTrue(self.app._polling_throttled())
+
+    @patch('usage_monitor_for_copilot.app.IDLE_PAUSE', 300)
+    def test_open_popup_throttled_after_idle_pause(self):
+        """The idle time decides with the popup open: below idle_pause normal, from it on throttled."""
+        self.app._popup_open = True
+        with patch('usage_monitor_for_copilot.app.get_idle_seconds', return_value=299.0):
             self.assertFalse(self.app._polling_throttled())
+        with patch('usage_monitor_for_copilot.app.get_idle_seconds', return_value=300.0):
+            self.assertTrue(self.app._polling_throttled())
 
     @patch('usage_monitor_for_copilot.app.is_workstation_locked', return_value=True)
     def test_open_popup_behind_lock_screen_throttled(self, _locked):
@@ -1552,9 +1738,9 @@ class TestPollingThrottled(unittest.TestCase):
             self.assertTrue(self.app._polling_throttled())
 
     @patch('usage_monitor_for_copilot.app.is_screensaver_running', return_value=True)
-    def test_screensaver_alone_does_not_throttle_present_user(self, _screensaver):
-        """A screensaver without an open popup still follows the idle decision."""
-        self.assertFalse(self.app._polling_throttled())
+    def test_screensaver_throttles_without_idle(self, _screensaver):
+        """A screensaver covers the tray too, so it throttles even when idle_pause has not been reached."""
+        self.assertTrue(self.app._polling_throttled())
 
 
 # ---------------------------------------------------------------------------
@@ -2464,6 +2650,37 @@ class TestAccountSwitchDetection(unittest.TestCase):
         # prev_utilization must be cleared so reset detection cannot fire on next cycle
         self.assertEqual(self.app._prev_utilization, {})
 
+    def _update_with_account(self, cache, uuid, utilization):
+        """Run one update of the real cache for the given account."""
+        cache._last_success_time = 0  # lift the cooldown
+        cache._profile = {'account': {'uuid': uuid, 'email': f'{uuid}@example.com'}}
+        data = {'seven_day': {'utilization': utilization, 'resets_at': '2026-11-05T19:00:00+00:00'}}
+        with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=data), patch.object(cache, 'ensure_profile'):
+            self.app.update()
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
+    @patch('usage_monitor_for_copilot.app.create_icon_image')
+    def test_account_switch_restarts_reading_log(self, _icon, _tooltip):
+        """Same reset time and higher usage on the new account: the old account's curve does not continue."""
+        cache = self.app.cache = UsageCache()
+        self._update_with_account(cache, 'uuid-old', 10.0)
+        self._update_with_account(cache, 'uuid-old', 20.0)
+        self._update_with_account(cache, 'uuid-new', 60.0)
+
+        self.assertEqual([pct for _, pct in cache.snapshot.history['seven_day']['samples']], [60.0])
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
+    @patch('usage_monitor_for_copilot.app.create_icon_image')
+    def test_same_account_keeps_reading_log(self, _icon, _tooltip):
+        """Without a switch every reading stays in the log."""
+        cache = self.app.cache = UsageCache()
+        self._update_with_account(cache, 'uuid-same', 10.0)
+        self._update_with_account(cache, 'uuid-same', 20.0)
+
+        self.assertEqual([pct for _, pct in cache.snapshot.history['seven_day']['samples']], [10.0, 20.0])
+
     @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
     @patch('usage_monitor_for_copilot.app.create_icon_image')
     def test_account_switch_clears_notified_thresholds(self, _icon, _tooltip):
@@ -2788,11 +3005,22 @@ class TestUpdateForce(unittest.TestCase):
 
     def test_force_forwarded_to_cache_update(self):
         self.app.update(force=True)
-        self.app.cache.update.assert_called_once_with(force=True)
+        self.app.cache.update.assert_called_once_with(force=True, manual=False, with_prepaid=False)
 
     def test_default_not_forced(self):
         self.app.update()
-        self.app.cache.update.assert_called_once_with(force=False)
+        self.app.cache.update.assert_called_once_with(force=False, manual=False, with_prepaid=False)
+
+    def test_manual_forwarded_to_cache_update(self):
+        """A manual application update reaches the cache with its own flag."""
+        self.app.update(manual=True)
+        self.app.cache.update.assert_called_once_with(force=False, manual=True, with_prepaid=False)
+
+    def test_open_popup_reads_prepaid_balance(self):
+        """The prepaid balance is read along with the usage only while the popup shows it."""
+        self.app._popup_open = True
+        self.app.update()
+        self.app.cache.update.assert_called_once_with(force=False, manual=False, with_prepaid=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2910,6 +3138,25 @@ class TestStartupCommand(unittest.TestCase):
         env = mock_cmd.call_args[0][1]
         self.assertIn('USAGE_MONITOR_UTILIZATION_CHAT', env)
         self.assertNotIn('USAGE_MONITOR_UTILIZATION_COMPLETIONS', env)
+
+    @patch('usage_monitor_for_copilot.app.ON_STARTUP_COMMAND', ['echo startup'])
+    @patch('usage_monitor_for_copilot.app.run_event_command')
+    @patch('usage_monitor_for_copilot.app.format_tooltip', return_value='tooltip')
+    @patch('usage_monitor_for_copilot.app.create_icon_image')
+    def test_skips_quota_without_utilization(self, _icon, _tooltip, mock_cmd):
+        """A quota field carrying no utilization reports nothing rather than zero."""
+        data = {
+            'five_hour': {'utilization': 10.0, 'resets_at': '2026-01-01T00:00:00Z'},
+            'seven_day_opus': {'utilization': None, 'resets_at': '2026-01-08T00:00:00Z'},
+        }
+        self.app.cache.update.return_value = UpdateResult(data=data)
+
+        self.app.update()
+
+        env = mock_cmd.call_args[0][1]
+        self.assertIn('USAGE_MONITOR_UTILIZATION_FIVE_HOUR', env)
+        self.assertNotIn('USAGE_MONITOR_UTILIZATION_SEVEN_DAY_OPUS', env)
+        self.assertNotIn('USAGE_MONITOR_RESETS_AT_SEVEN_DAY_OPUS', env)
 
     @patch('usage_monitor_for_copilot.app.ON_STARTUP_COMMAND', ['echo startup'])
     @patch('usage_monitor_for_copilot.app.run_event_command')
@@ -3066,6 +3313,94 @@ class TestAutostartWiring(unittest.TestCase):
         self._ready(supported=False).assert_not_called()
 
 
+class TestNotificationIdentityWiring(unittest.TestCase):
+    """Every notification path hands the registered identity to the platform layer."""
+
+    def _app(self, registered):
+        with patch('usage_monitor_for_copilot.app.pystray'), \
+             patch('usage_monitor_for_copilot.app.create_icon_image'), \
+             patch('usage_monitor_for_copilot.app.taskbar_uses_light_theme', return_value=False), \
+             patch('usage_monitor_for_copilot.app.install_tray_activate_handler'):
+            app = UsageMonitorForCopilot(notification_identity_registered=registered)
+        app.icon = MagicMock()
+
+        return app
+
+    def test_defaults_to_no_identity(self):
+        """Without the registration result the app must not assume a toast identity."""
+        app = _make_app()
+        self.addCleanup(_cleanup, app)
+
+        with patch('usage_monitor_for_copilot.app.show_notification') as mock_show:
+            app._notify('message', 'title')
+
+        mock_show.assert_called_once_with(app.icon, 'message', 'title', False)
+
+    def test_immediate_notification_passes_identity(self):
+        """A notification shown right away carries the registration result."""
+        app = self._app(registered=True)
+
+        with patch('usage_monitor_for_copilot.app.show_notification') as mock_show, \
+             patch.object(app, '_is_user_away', return_value=False):
+            app._notify_or_defer('reset', 'message', 'title')
+
+        mock_show.assert_called_once_with(app.icon, 'message', 'title', True)
+
+    def test_deferred_notification_passes_identity(self):
+        """A notification flushed after the user returns carries it too."""
+        app = self._app(registered=True)
+        app._deferred_notifications = {'reset': ('message', 'title')}
+
+        with patch('usage_monitor_for_copilot.app.show_notification') as mock_show:
+            app._flush_deferred_notifications()
+
+        mock_show.assert_called_once_with(app.icon, 'message', 'title', True)
+
+    def test_missing_token_warning_passes_identity(self):
+        """The startup warning about a missing token goes through the same path."""
+        app = self._app(registered=True)
+
+        with patch('usage_monitor_for_copilot.app.show_notification') as mock_show, \
+             patch('usage_monitor_for_copilot.app.autostart_supported', return_value=False), \
+             patch('usage_monitor_for_copilot.app.api_headers', return_value=None), \
+             patch('usage_monitor_for_copilot.app.threading.Thread'), \
+             patch.object(app, 'poll_loop'):
+            app._on_icon_ready(app.icon)
+
+        mock_show.assert_called_once()
+        self.assertIs(mock_show.call_args.args[3], True)
+
+
+class TestActivateWiring(unittest.TestCase):
+    """Tests for wiring the panel's left-click to the popup."""
+
+    def _build(self, command, double_click_installed):
+        """Construct an app and return it with the mocked activate installer."""
+        with patch('usage_monitor_for_copilot.app.pystray'), \
+             patch('usage_monitor_for_copilot.app.create_icon_image'), \
+             patch('usage_monitor_for_copilot.app.taskbar_uses_light_theme', return_value=False), \
+             patch('usage_monitor_for_copilot.app.QUICK_ACTION_COMMAND', command), \
+             patch('usage_monitor_for_copilot.app.install_tray_click_handler', return_value=double_click_installed), \
+             patch('usage_monitor_for_copilot.app.install_tray_activate_handler') as mock_install, \
+             patch('builtins.print'):
+            app = UsageMonitorForCopilot()
+
+        return app, mock_install
+
+    def test_left_click_opens_the_popup(self):
+        """Without a quick action the activate handler is installed and opens the popup."""
+        app, mock_install = self._build(command=[], double_click_installed=False)
+
+        mock_install.assert_called_once_with(app.on_show_popup)
+
+    def test_left_click_opens_the_popup_with_a_quick_action(self):
+        """A quick action without double-click support still leaves the left-click on the popup, not on the command."""
+        app, mock_install = self._build(command=['notepad'], double_click_installed=False)
+
+        mock_install.assert_called_once_with(app.on_show_popup)
+        self.assertFalse(app.double_click_installed)
+
+
 class TestDoubleClickWiring(unittest.TestCase):
     """Tests for wiring the optional double-click command to the tray icon."""
 
@@ -3082,6 +3417,7 @@ class TestDoubleClickWiring(unittest.TestCase):
         with patch('usage_monitor_for_copilot.app.pystray'), \
              patch('usage_monitor_for_copilot.app.create_icon_image'), \
              patch('usage_monitor_for_copilot.app.taskbar_uses_light_theme', return_value=False), \
+             patch('usage_monitor_for_copilot.app.install_tray_activate_handler'), \
              patch('usage_monitor_for_copilot.app.install_tray_click_handler', return_value=installed) as mock_install, \
              patch('builtins.print') as mock_print:
             app = UsageMonitorForCopilot()
@@ -3145,6 +3481,79 @@ class TestDoubleClickWiring(unittest.TestCase):
         _icon, on_single, on_double = mock_install.call_args[0]
         self.assertEqual(on_single, app.on_show_popup)
         self.assertEqual(on_double, app._run_quick_action)
+
+
+# ---------------------------------------------------------------------------
+# Manual refresh
+# ---------------------------------------------------------------------------
+
+class TestManualRefresh(unittest.TestCase):
+    """Manual requests coalesce without blocking the tray thread."""
+
+    def test_overlapping_requests_share_update(self) -> None:
+        """A second request while one runs waits for it instead of starting another update."""
+        app = _make_app()
+        self.addCleanup(_cleanup, app)
+        entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        original_wait = app._manual_refresh_condition.wait
+
+        def wait_for_update():
+            waiting.set()
+            return original_wait()
+
+        def update(*, manual=False):
+            self.assertTrue(manual)
+            entered.set()
+            self.assertTrue(release.wait(3))
+
+        with patch.object(app, 'update', side_effect=update) as called,              patch.object(app._manual_refresh_condition, 'wait', side_effect=wait_for_update):
+            first = threading.Thread(target=app.refresh_now)
+            second = threading.Thread(target=app.refresh_now)
+            first.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                second.start()
+                self.assertTrue(waiting.wait(3))
+            finally:
+                release.set()
+                first.join(3)
+                if second.ident is not None:
+                    second.join(3)
+            called.assert_called_once_with(manual=True)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertFalse(app._manual_refresh_active)
+
+    def test_failure_releases_manual_guard(self) -> None:
+        """An exception in the update leaves the next manual request free to run."""
+        app = _make_app()
+        self.addCleanup(_cleanup, app)
+        with patch.object(app, 'update', side_effect=RuntimeError('synthetic failure')):
+            with self.assertRaises(RuntimeError):
+                app.refresh_now()
+        self.assertFalse(app._manual_refresh_active)
+
+        with patch.object(app, 'update') as update:
+            app.refresh_now()
+        update.assert_called_once_with(manual=True)
+
+    def test_request_reaches_real_update_and_cache(self) -> None:
+        """The manual entry point forwards the flag without mocking app.update."""
+        app = _make_app()
+        self.addCleanup(_cleanup, app)
+        with patch.object(app.cache, 'update', return_value=UpdateResult(data=None)) as update:
+            app.refresh_now()
+        update.assert_called_once_with(force=False, manual=True, with_prepaid=False)
+
+    def test_tray_action_is_asynchronous(self) -> None:
+        """The tray entry hands the refresh to a worker thread."""
+        app = _make_app()
+        self.addCleanup(_cleanup, app)
+        with patch('usage_monitor_for_copilot.app.threading.Thread') as worker:
+            app.on_refresh()
+        worker.assert_called_once_with(target=app.refresh_now, daemon=True)
+        worker.return_value.start.assert_called_once_with()
 
 
 if __name__ == '__main__':

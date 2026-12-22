@@ -34,6 +34,39 @@ Threshold lookup uses a fallback chain: exact match on the field name, then no a
 }
 ```
 
+## Work-hour pacing
+
+By default the time marker advances around the clock, including nights and weekends. Set an active schedule to count only your working hours. The [forecast chart](#forecast-chart) follows the same schedule: its projection stays flat outside your working hours.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `active_schedule` | not set | Working hours per weekday in local 24-hour time. Not set means wall-clock pacing |
+| `active_schedule_fields` | not set | Which quotas use the schedule. Not set means every quota; `[]` means none |
+
+```json
+{
+    "active_schedule": {
+        "mon": [9, 17],
+        "tue": [[9, 12], [13, 17]],
+        "wed": [9, 17],
+        "thu": [9, 17],
+        "fri": [9, 15]
+    }
+}
+```
+
+Use the weekday keys `mon` through `sun`. A missing weekday or `[]` has no working hours. A day takes one `[start, end]` slot, or a list of slots for a split day. Fractional hours are allowed: `9.5` means 09:30. A start must be from 0 to below 24, an end from 0 to 24. Start and end must differ - use `[0, 24]` for a full day. If the end is before the start, the slot runs past midnight: `"fri": [22, 6]` lasts until Saturday 06:00. Overlapping slots count once.
+
+With a schedule, the popup marker, the red warning color, time-aware alerts and the tray icon marker (including `overage` mode) all use the share of working time that has passed. The marker stands still outside your working hours. The dividers mark the start of each working day instead of midnight; a lunch break adds no divider. Slots follow the local time of your computer, including daylight saving changes. If a quota period contains no working time at all, the bar falls back to wall-clock pacing and midnight dividers. Holidays and vacations are not supported.
+
+To limit the schedule to particular quotas, list their names in `active_schedule_fields`. A `*` matches any part of a name. Unlike in `popup_fields`, `-field` exclusions are not available:
+
+```json
+{
+    "active_schedule_fields": ["premium_*"]
+}
+```
+
 ## Copilot CLI command
 
 The popup lists the Copilot version of the natively installed CLI. Installs it cannot see - most commonly a Copilot CLI running inside WSL - are missing from that list. Use `cli_command` to have their versions reported as well.
@@ -65,7 +98,9 @@ The tray tooltip shows a quick usage summary when you hover over the icon. By de
 |-----|---------|-------------|
 | `tooltip_fields` | `["premium_interactions"]` | Which usage fields to show in the tray tooltip, in order |
 
-Must be an array of non-empty strings. Duplicates are silently removed. An empty array `[]` is valid (tooltip shows only the title, no usage fields). Unknown field names are accepted - if a field is missing from the API response (or not part of the current plan), it is simply skipped.
+Must be an array of non-empty strings. Duplicates are silently removed. An empty array `[]` is valid (tooltip shows only the title, no usage fields). Unknown field names are accepted. A field gives up its line when it is missing from the API response (or not part of the current plan). The next bar of the detail popup then takes the line, as for the [tray icon bars](#tray-icon-bars). If no other quota is left, the line is left out.
+
+Each line shows the quota and its percentage, e.g. `Premium Interactions: 42%`. The reset countdown is in the detail popup. On Windows the tooltip holds at most 127 characters - lines that do not fit are left out.
 
 **Common field names:** `chat`, `completions`, `premium_interactions`, plus any additional quota key GitHub adds to the API later.
 
@@ -83,9 +118,11 @@ The popup shows usage bars for all active quota types by default. Use `popup_fie
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `popup_fields` | `["*"]` | Which usage fields to show in the popup, in order. `"*"` is a wildcard meaning "all remaining non-null fields, in the order the API reports them" |
+| `popup_fields` | `["*"]` | Which usage fields to show in the popup, in order. `"*"` includes all remaining non-null fields, in the order the API reports them; `"-field_name"` excludes a field |
 
-Must be an array of non-empty strings. `"*"` may appear at most once. Duplicates are silently removed. Unknown field names are accepted - if a field is missing from the API response, it is simply skipped.
+Must be an array of non-empty strings. `"*"` may appear at most once. Duplicates are silently removed. Unknown field names are accepted. Bare `"-"` and `"-*"` are invalid. A field that is missing from the API response is skipped.
+
+Prefix a field name with `"-"` to hide its bar, for example `"-chat"`. Exclusions match exact field names, not patterns, and override both explicit inclusions and `"*"` regardless of their position in the list. Unknown exclusions have no effect. A list containing only exclusions shows no bars; include `"*"` to keep the other quota types.
 
 **Common field names:** `chat`, `completions`, `premium_interactions`. Additional quota keys GitHub adds later are included automatically by `"*"`.
 
@@ -98,6 +135,7 @@ Must be an array of non-empty strings. `"*"` may appear at most once. Duplicates
 | *(not set)* | All non-null fields in the order the API reports |
 | `["premium_interactions", "*"]` | Premium Interactions first, then all remaining fields |
 | `["chat", "premium_interactions"]` | Only these two, everything else hidden |
+| `["*", "-chat", "-completions"]` | All fields except `chat` and `completions` |
 | `["*"]` | Same as not set |
 
 ```json
@@ -105,6 +143,26 @@ Must be an array of non-empty strings. `"*"` may appear at most once. Duplicates
     "popup_fields": ["premium_interactions", "*"]
 }
 ```
+
+## Forecast chart
+
+Set `forecast_chart` to draw the quota on your tray icon as a chart in the detail popup, in place of its bar.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `forecast_chart` | `false` | Draw the popup entry of the first [`icon_fields`](#tray-icon-bars) quota as a chart instead of a bar |
+
+```json
+{
+    "forecast_chart": true
+}
+```
+
+The chart shows your usage so far and, as a dashed line, where it is heading by the reset. The text below it says where that line ends: "At this pace: empty ~Tue 17", or "At this pace: ~72% at reset" if the quota lasts. The numbers on the time axis are the Mondays of the month. This is an estimate, not a promise. A burst of usage can change it quickly.
+
+While the app runs, it learns in which hours of the day you usually use Copilot. After 24 hours of running, the line rises in those hours and stays nearly flat in the others, such as the night. It then follows your pace of the last 24 hours. Before that, it follows your average pace since the last reset and counts every hour the same. If you set [working hours](#work-hour-pacing), the line of a quota they apply to follows your average pace since the last reset and rises only during those hours. Restarting the app starts the learning over.
+
+The line is solid from the first reading after the app started, and dotted before that. The window is the local calendar month described in [Tray icon bars](#tray-icon-bars).
 
 ## Compact pinned view
 
@@ -120,7 +178,7 @@ Entries can be either a **section key** or a **usage field name**:
 
 **Section keys:** `copilot_code` (installed CLI version), `status` (the footer with the update time). The usage bar section itself cannot be hidden as a whole - hide individual bars by their field name instead. When nothing but the usage bars is left, the "Usage" heading is dropped automatically.
 
-**Usage field names:** any quota field returned by the API, for example `chat`, `completions`, or `premium_interactions`. This hides that single bar in the pinned view, independent of [`popup_fields`](#popup-fields) (which controls the normal, unpinned popup).
+**Usage field names:** any quota field returned by the API, for example `chat`, `completions`, or `premium_interactions`. This hides that single bar from the [`popup_fields`](#popup-fields) selection while the popup is pinned.
 
 **Example** - pin to a minimal view with only the premium-interactions bar:
 
@@ -136,10 +194,10 @@ The tray icon displays a small progress bar for each field listed in `icon_field
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `icon_fields` | `["premium_interactions"]` | Which usage field(s) to show as icon bars. The first entry determines the icon text; a second entry adds a bottom bar |
+| `icon_fields` | `["premium_interactions"]` | Which usage field(s) to show as icon bars. The first entry determines the icon text and the quota of the [forecast chart](#forecast-chart); a second entry adds a bottom bar |
 | `icon_style` | `"number+bars"` | Icon layout: `"number+bars"` shows the first field's percentage above its progress bar(s); `"numbers"` shows each field as a stacked percentage without bars |
 
-Must be an array of non-empty strings. Unknown field names are accepted - if a field is missing from the API response (or not part of the current plan), its bar shows 0%.
+Must be an array of non-empty strings. Unknown field names are accepted. A field gives up its place when it is missing from the API response (or not part of the current plan). The next bar of the detail popup then fills it. A bar shows 0% only when no other quota is left.
 
 **Common field names:** `chat`, `completions`, `premium_interactions`, plus any additional quota key GitHub adds to the API later.
 
@@ -165,16 +223,24 @@ Run a shell command when a usage event occurs. See [Event Commands](event-comman
 | `on_threshold_command` | *(none)* | Shell command (or array of commands) to run when usage crosses a configured alert threshold |
 | `quick_action_command` | *(none)* | Shell command (or array of commands) to run when you trigger the quick action. Triggered by a double-click on the tray icon, or by the **Run Quick Action** menu entry where the desktop keeps the click. Formerly `on_double_click_command`, which still works |
 
+## MCP server
+
+Lets Copilot ask the app how much of your quota is left. See [MCP Server](mcp-server.md) for the setup.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `mcp_server` | `false` | Answer the `--mcp` process that Copilot starts. While this is `false`, the app opens no channel for it |
+
 ## Polling intervals
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `poll_interval` | `180` | Seconds between API updates |
-| `poll_fast` | `120` | Seconds when usage is actively increasing |
+| `poll_fast` | `120` | Seconds when usage is actively increasing. Also the minimum time between two manual refreshes |
 | `poll_fast_extra` | `2` | Extra fast polls after usage stops increasing |
 | `poll_error` | `30` | Seconds after a transient error (5xx, network). Rate-limit errors (429) use exponential backoff instead |
-| `max_backoff` | `900` | Maximum backoff in seconds for rate-limit errors (15 min) |
-| `idle_pause` | `300` | Seconds of inactivity before polling slows down to `idle_interval` (0 = disable). A locked workstation slows down immediately. An open detail popup keeps the normal cadence unless the lock screen or a screensaver covers it |
+| `max_backoff` | `900` | Maximum backoff in seconds for rate-limit errors (15 min). If the server names a longer wait, the app waits up to one hour |
+| `idle_pause` | `300` | Seconds of inactivity before polling slows down to `idle_interval` (0 = disable). A locked workstation or a running screensaver slows down immediately. This also applies while the detail popup is open or pinned |
 | `idle_interval` | `900` | Seconds between API updates while nobody is at the machine (15 min). Quota resets are still picked up as they happen |
 
 ## Language
@@ -215,4 +281,4 @@ Override individual channels as RGBA arrays `[R, G, B, A]` (0-255). Unspecified 
 | `bar_divider` | `"#000c"` | Time dividers on progress bars |
 | `bar_marker` | `"#fffc"` | Time-position marker on progress bars |
 
-`bar_marker` colors the local-month time-position marker. `bar_divider` colors the daily dividers in popup bars. Both use the synthesized monthly boundary described in [Tray icon bars](#tray-icon-bars), not the unreliable `resetDate` returned by the CLI.
+`bar_marker` colors the local-month time-position marker. `bar_divider` colors the daily dividers in popup bars, or the workday starts when an [active schedule](#work-hour-pacing) applies. Both use the synthesized monthly boundary described in [Tray icon bars](#tray-icon-bars), not the unreliable `resetDate` returned by the CLI.

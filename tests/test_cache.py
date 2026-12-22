@@ -7,10 +7,16 @@ snapshot consistency, and state management.
 """
 from __future__ import annotations
 
+import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
-from usage_monitor_for_copilot.cache import CacheSnapshot, UpdateResult, UsageCache
+from usage_monitor_for_copilot.api import PrepaidCreditsUnavailable
+from usage_monitor_for_copilot.cache import (
+    MAX_RETRY_AFTER, PREPAID_INTERVAL, CacheSnapshot, UpdateResult, UsageCache, _profile_log_summary, reset_offsets,
+)
 from usage_monitor_for_copilot.copilot_cli import RefreshResult
 
 _SUCCESS_DATA = {'premium_interactions': {'utilization': 42.0}}
@@ -165,14 +171,14 @@ class TestCooldownBehavior(unittest.TestCase):
     @patch('usage_monitor_for_copilot.cache.time')
     def test_backward_clock_jump_caps_rate_limit_backoff(self, mock_time, _mock_fetch):
         """After a backward clock jump, the remaining 429 backoff is capped to
-        MAX_BACKOFF instead of lasting until the pre-jump timestamp."""
+        the longest honored Retry-After instead of lasting until the pre-jump timestamp."""
         cache = _make_cache()
-        cache._rate_limit_until = 10000.0
+        cache._rate_limit_until = 20000.0
 
         mock_time.time.return_value = 5000.0
         cache.update()
 
-        self.assertLessEqual(cache._rate_limit_until - 5000.0, 900)
+        self.assertLessEqual(cache._rate_limit_until - 5000.0, MAX_RETRY_AFTER)
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +187,100 @@ class TestCooldownBehavior(unittest.TestCase):
 
 class TestSuccessState(unittest.TestCase):
     """Tests for state updates after successful API calls."""
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    def test_success_logs_readings_in_snapshot(self):
+        """Every successful fetch adds its readings to the snapshot's in-memory history."""
+        cache = _make_cache()
+        weekly = {'seven_day': {'utilization': 10.0, 'resets_at': '2026-11-05T19:00:00+00:00'}}
+        rising = {'seven_day': {'utilization': 12.0, 'resets_at': '2026-11-05T19:00:00+00:00'}}
+        with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=weekly):
+            cache.update()
+        first = cache.snapshot
+        cache._last_success_time = 0  # lift the cooldown for the second fetch
+        with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=rising):
+            cache.update()
+
+        self.assertEqual([pct for _, pct in cache.snapshot.history['seven_day']['samples']], [10.0, 12.0])
+        self.assertEqual([pct for _, pct in first.history['seven_day']['samples']], [10.0])
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    def test_success_learns_activity_profile(self):
+        """The rise between two fetches lands in the activity profile of the snapshot."""
+        cache = _make_cache()
+        clock = [1_793_000_000.0]
+        resets_at = '2026-11-05T19:00:00+00:00'
+        with patch('usage_monitor_for_copilot.cache.time.time', side_effect=lambda: clock[0]):
+            with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'seven_day': {'utilization': 10.0, 'resets_at': resets_at}}):
+                cache.update()
+            clock[0] += 600
+            with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'seven_day': {'utilization': 13.0, 'resets_at': resets_at}}):
+                cache.update()
+
+        profile = cache.snapshot.activity['seven_day']
+        self.assertAlmostEqual(sum(profile['usage']), 3.0)
+        self.assertAlmostEqual(sum(profile['seconds']), 600.0)
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    def test_restart_history_clears_activity_profile(self):
+        """After an account switch the previous account's rhythm no longer shapes the projection."""
+        cache = _make_cache()
+        cache._activity = {'seven_day': {'usage': (1.0,) * 24, 'seconds': (3600.0,) * 24}}
+        cache.restart_history()
+        self.assertEqual(cache.snapshot.activity, {})
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', False)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'seven_day': {'utilization': 10.0, 'resets_at': '2026-11-05T19:00:00+00:00'}})
+    def test_no_readings_logged_without_forecast_chart(self, _mock):
+        """With the chart disabled nothing reads the log, so a fetch records nothing."""
+        cache = _make_cache()
+        cache.update()
+        self.assertEqual(cache.snapshot.history, {})
+        self.assertEqual(cache.snapshot.activity, {})
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', False)
+    def test_restart_history_without_forecast_chart(self):
+        """With the chart disabled a restart neither records a reading nor bumps the version."""
+        cache = _make_cache()
+        with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'seven_day': {'utilization': 10.0, 'resets_at': '2026-11-05T19:00:00+00:00'}}):
+            cache.update()
+        version_before = cache.snapshot.version
+
+        cache.restart_history()
+
+        self.assertEqual(cache.snapshot.history, {})
+        self.assertEqual(cache.snapshot.version, version_before)
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    def test_restart_history_keeps_only_the_latest_reading(self):
+        """After an account switch the log holds only the new account's first reading."""
+        cache = _make_cache()
+        resets_at = '2026-11-05T19:00:00+00:00'
+        with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'seven_day': {'utilization': 10.0, 'resets_at': resets_at}}):
+            cache.update()
+        cache._last_success_time = 0  # lift the cooldown for the second fetch
+        with patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'seven_day': {'utilization': 60.0, 'resets_at': resets_at}}):
+            cache.update()
+        version_before = cache.snapshot.version
+
+        cache.restart_history()
+
+        self.assertEqual([pct for _, pct in cache.snapshot.history['seven_day']['samples']], [60.0])
+        self.assertGreater(cache.snapshot.version, version_before)
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    def test_restart_history_without_data(self):
+        """Restarting before the first successful fetch leaves an empty log."""
+        cache = _make_cache()
+        cache.restart_history()
+        self.assertEqual(cache.snapshot.history, {})
+
+    @patch('usage_monitor_for_copilot.cache.FORECAST_CHART', True)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_ERROR_DATA)
+    def test_error_leaves_history_unchanged(self, _mock):
+        cache = _make_cache()
+        cache.update()
+        self.assertEqual(cache.snapshot.history, {})
 
     @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
     def test_success_stores_usage_data(self, _mock):
@@ -462,18 +562,52 @@ class TestRateLimitGuard(unittest.TestCase):
 
     @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'error': 'HTTP 429', 'rate_limited': True, 'retry_after': 86400})
     @patch('usage_monitor_for_copilot.cache.time')
-    def test_retry_after_capped_by_max_backoff(self, mock_time, mock_fetch):
-        """Unreasonably large retry_after is capped to MAX_BACKOFF (900s)."""
+    def test_retry_after_capped_by_max_retry_after(self, mock_time, mock_fetch):
+        """Unreasonably large retry_after is capped to MAX_RETRY_AFTER (one hour)."""
         cache = _make_cache()
         mock_time.time.return_value = 1000.0
         cache.update()
         mock_fetch.reset_mock()
 
-        # At 901s: past MAX_BACKOFF cap
-        mock_time.time.return_value = 1901.0
+        mock_time.time.return_value = 1000.0 + MAX_RETRY_AFTER - 1
+        self.assertIsNone(cache.update().data)
+        mock_fetch.assert_not_called()
+
+        mock_time.time.return_value = 1000.0 + MAX_RETRY_AFTER + 1
         mock_fetch.return_value = _SUCCESS_DATA
         result = cache.update()
         self.assertIsNotNone(result.data)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'error': 'HTTP 429', 'rate_limited': True, 'retry_after': 3598})
+    @patch('usage_monitor_for_copilot.cache.time')
+    def test_retry_after_beyond_max_backoff_is_honored(self, mock_time, mock_fetch):
+        """A one-hour lockout is waited out in one go instead of retried every MAX_BACKOFF (900s)."""
+        cache = _make_cache()
+        mock_time.time.return_value = 1000.0
+        cache.update()
+        mock_fetch.reset_mock()
+
+        for elapsed in (901, 1801, 2701, 3597):
+            with self.subTest(elapsed=elapsed):
+                mock_time.time.return_value = 1000.0 + elapsed
+                self.assertIsNone(cache.update().data)
+        mock_fetch.assert_not_called()
+        self.assertAlmostEqual(cache.rate_limit_remaining, 1.0)
+
+        mock_time.time.return_value = 1000.0 + 3599
+        mock_fetch.return_value = _SUCCESS_DATA
+        self.assertIsNotNone(cache.update().data)
+
+    @patch('usage_monitor_for_copilot.cache.MAX_BACKOFF', 7200)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'error': 'HTTP 429', 'rate_limited': True, 'retry_after': 86400})
+    @patch('usage_monitor_for_copilot.cache.time')
+    def test_larger_max_backoff_setting_raises_the_retry_after_cap(self, mock_time, _mock_fetch):
+        """A max_backoff configured above one hour is never lowered by MAX_RETRY_AFTER."""
+        cache = _make_cache()
+        mock_time.time.return_value = 1000.0
+        cache.update()
+
+        self.assertEqual(cache.rate_limit_remaining, 7200)
 
     @patch('usage_monitor_for_copilot.cache.fetch_usage')
     @patch('usage_monitor_for_copilot.cache.time')
@@ -806,6 +940,13 @@ class TestSnapshot(unittest.TestCase):
         self.assertEqual(snap.last_error, 'some error')
         self.assertEqual(snap.version, 42)
 
+    def test_manual_refresh_feedback_defaults_to_empty(self) -> None:
+        """A fresh cache has no deferred-manual-action message or retry timestamp."""
+        snapshot = _make_cache().snapshot
+
+        self.assertIsNone(snapshot.manual_refresh_reason)
+        self.assertIsNone(snapshot.manual_refresh_retry_at)
+
     def test_snapshot_is_frozen(self):
         cache = _make_cache()
         snap = cache.snapshot
@@ -912,6 +1053,45 @@ class TestEnsureProfile(unittest.TestCase):
         mock_fetch.assert_called_once()
         self.assertEqual(cache.profile, {'name': 'Test User'})
 
+    @patch('usage_monitor_for_copilot.cache.fetch_profile')
+    def test_logs_plan_identifiers(self, mock_fetch):
+        """The verbose log names the plan identifiers the API reported, so a wrong plan name can be traced."""
+        mock_fetch.return_value = {
+            'account': {'email': 'secret@example.com'},
+            'organization': {'organization_type': 'copilot_max', 'rate_limit_tier': 'default_copilot_max_20x', 'plan_display_name': 'Ultra'},
+        }
+        cache = _make_cache()
+        with self.assertLogs('usage_monitor_for_copilot.cache', level='INFO') as logs:
+            cache.ensure_profile()
+
+        self.assertIn(
+            "fetch_profile -> OK (organization_type='copilot_max', rate_limit_tier='default_copilot_max_20x', plan_display_name='Ultra')",
+            logs.output[-1],
+        )
+        self.assertNotIn('secret@example.com', '\n'.join(logs.output))
+
+
+class TestProfileLogSummary(unittest.TestCase):
+    """Tests for _profile_log_summary()."""
+
+    def test_failed_fetch(self):
+        self.assertEqual(_profile_log_summary(None), 'failed')
+        self.assertEqual(_profile_log_summary({}), 'failed')
+
+    def test_missing_identifiers_show_as_none(self):
+        """A missing or null identifier is logged as None, apart from an empty string."""
+        summary = _profile_log_summary({'organization': {'organization_type': 'pro', 'rate_limit_tier': ''}})
+        self.assertEqual(summary, "OK (organization_type='pro', rate_limit_tier='', plan_display_name=None)")
+
+    def test_unusable_organization_block(self):
+        """An organization block that is null or not a dict logs plain OK instead of raising."""
+        for organization in (None, [], 'copilot_max'):
+            with self.subTest(organization=organization):
+                self.assertEqual(_profile_log_summary({'organization': organization}), 'OK')
+
+    def test_non_dict_profile(self):
+        self.assertEqual(_profile_log_summary(['unexpected']), 'OK')  # type: ignore[arg-type]  # undocumented response shape
+
 
 # ---------------------------------------------------------------------------
 # UpdateResult
@@ -1014,16 +1194,16 @@ _EXTRA_USAGE_DATA = {**_SUCCESS_DATA, 'extra_usage': {'is_enabled': True, 'used_
 
 
 class TestPrepaidBalance(unittest.TestCase):
-    """Tests for fetching the prepaid credit balance alongside the usage data."""
+    """Tests for fetching the prepaid credit balance alongside the usage data while the popup is open."""
 
     @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
     @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
     def test_success_stores_balance(self, _mock_fetch, mock_prepaid):
-        """A successful usage fetch stores the balance for the same cycle."""
+        """A successful usage fetch with the popup open stores the balance for the same cycle."""
         cache = _make_cache()
         cache._profile = _ORG_PROFILE
 
-        cache.update()
+        cache.update(with_prepaid=True)
 
         mock_prepaid.assert_called_once_with('org-uuid-1')
         self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
@@ -1038,7 +1218,7 @@ class TestPrepaidBalance(unittest.TestCase):
                 cache = _make_cache()
                 cache._profile = profile
 
-                cache.update()
+                cache.update(with_prepaid=True)
 
                 mock_prepaid.assert_not_called()
                 self.assertIsNone(cache.prepaid)
@@ -1050,7 +1230,7 @@ class TestPrepaidBalance(unittest.TestCase):
         cache = _make_cache()
         cache._profile = _ORG_PROFILE
 
-        result = cache.update()
+        result = cache.update(with_prepaid=True)
 
         self.assertEqual(result.data, _EXTRA_USAGE_DATA)
         self.assertEqual(cache.usage, _EXTRA_USAGE_DATA)
@@ -1059,17 +1239,65 @@ class TestPrepaidBalance(unittest.TestCase):
         self.assertIsNone(cache.prepaid)
 
     @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=None)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok')
     @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
-    def test_balance_cleared_when_no_longer_available(self, _mock_fetch, mock_prepaid):
+    def test_balance_cleared_when_no_longer_available(self, _mock_fetch, _mock_token, mock_prepaid):
         """A balance that disappears is cleared instead of being shown stale."""
         cache = _make_cache()
         cache._profile = _ORG_PROFILE
         cache._prepaid = _PREPAID_BALANCE
+        cache._prepaid_token = 'tok'
 
-        cache.update()
+        cache.update(with_prepaid=True)
 
         self.assertIsNone(cache.prepaid)
         mock_prepaid.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', side_effect=PrepaidCreditsUnavailable())
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_failed_read_keeps_last_balance(self, _mock_fetch, _mock_token, mock_prepaid):
+        """A read that fails without an answer (429, server error, no connection) keeps the balance on screen."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        cache._prepaid = _PREPAID_BALANCE
+        cache._prepaid_token = 'tok'
+
+        result = cache.update(with_prepaid=True)
+
+        self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
+        self.assertEqual(result.data, _EXTRA_USAGE_DATA)
+        mock_prepaid.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.time')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', side_effect=PrepaidCreditsUnavailable())
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_failed_read_waits_a_full_interval(self, _mock_fetch, _mock_token, mock_prepaid, mock_time):
+        """A failed read is not retried with the next usage fetch - it counts against the rate limit too."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        mock_time.time.return_value = 1000.0
+        cache.update(with_prepaid=True)
+
+        mock_time.time.return_value = 1000.0 + 121  # > POLL_FAST (120s)
+        cache.update(with_prepaid=True)
+
+        mock_prepaid.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', side_effect=PrepaidCreditsUnavailable())
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok-b')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_failed_read_does_not_keep_another_tokens_balance(self, _mock_fetch, _mock_token, _mock_prepaid):
+        """A balance read with another token may belong to another account and is not carried over."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        cache._prepaid = _PREPAID_BALANCE
+        cache._prepaid_token = 'tok-a'
+
+        cache.update(with_prepaid=True)
+
+        self.assertIsNone(cache.prepaid)
 
     @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
     @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_ERROR_DATA)
@@ -1078,26 +1306,27 @@ class TestPrepaidBalance(unittest.TestCase):
         cache = _make_cache()
         cache._profile = _ORG_PROFILE
 
-        cache.update()
+        cache.update(with_prepaid=True)
 
         mock_prepaid.assert_not_called()
         self.assertIsNone(cache.prepaid)
 
     @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
-    @patch('usage_monitor_for_copilot.cache.refresh_token')
-    @patch('usage_monitor_for_copilot.cache.read_access_token', side_effect=['tok-a', 'tok-b'])
-    @patch('usage_monitor_for_copilot.cache.fetch_usage')
-    def test_balance_fetched_after_recovered_auth_error(self, mock_fetch, _mock_token, _mock_refresh, mock_prepaid):
-        """A failed cycle does not request a separate legacy credit balance."""
-        mock_fetch.side_effect = [_AUTH_ERROR_DATA, _EXTRA_USAGE_DATA]
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok-new')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_changed_token_rereads_balance_within_cooldown(self, _mock_fetch, _mock_token, mock_prepaid):
+        """With the popup open, a balance read with another token is replaced in the same cycle despite the cooldown."""
         cache = _make_cache()
         cache._profile = _ORG_PROFILE
+        cache._prepaid = {'amount_minor': 1.0, 'currency': 'USD', 'decimal_places': 2}
+        cache._prepaid_token = 'tok-old'
+        cache._prepaid_read_at = time.time()
 
-        cache.update()
+        cache.update(with_prepaid=True)
 
-        mock_prepaid.assert_not_called()
-        self.assertIsNone(cache.prepaid)
-        mock_fetch.assert_called_once()
+        mock_prepaid.assert_called_once_with('org-uuid-1')
+        self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
+        self.assertEqual(cache._prepaid_token, 'tok-new')
 
     @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits')
     @patch('usage_monitor_for_copilot.cache.fetch_usage')
@@ -1109,10 +1338,210 @@ class TestPrepaidBalance(unittest.TestCase):
                 cache = _make_cache()
                 cache._profile = _ORG_PROFILE
 
-                cache.update()
+                cache.update(with_prepaid=True)
 
                 mock_prepaid.assert_not_called()
                 self.assertIsNone(cache.prepaid)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_background_poll_skips_request_and_keeps_balance(self, _mock_fetch, _mock_token, mock_prepaid):
+        """With the popup closed only the usage is fetched; the last balance of the same account is kept."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        cache._prepaid = _PREPAID_BALANCE
+        cache._prepaid_token = 'tok'
+
+        cache.update()
+
+        mock_prepaid.assert_not_called()
+        self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok-new')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_balance_of_other_token_dropped(self, _mock_fetch, _mock_token, _mock_prepaid):
+        """A balance read with another token is not shown next to the new account's usage, and is due again."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        cache._prepaid = _PREPAID_BALANCE
+        cache._prepaid_token = 'tok-old'
+        cache._prepaid_read_at = 10 ** 12
+
+        cache.update()
+
+        self.assertIsNone(cache.prepaid)
+        self.assertIsNone(cache._prepaid_read_at)
+
+    @patch('usage_monitor_for_copilot.cache.time')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_update_within_balance_cooldown_skips_request(self, mock_fetch, _mock_token, mock_prepaid, mock_time):
+        """A usage fetch less than POLL_FAST after the last balance read does not read it again."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        cache._usage = _EXTRA_USAGE_DATA
+        cache._usage_token = 'tok'
+        mock_time.time.return_value = 1000.0
+        cache.ensure_prepaid()
+
+        mock_time.time.return_value = 1050.0
+        cache.update(with_prepaid=True)
+
+        mock_fetch.assert_called_once()
+        mock_prepaid.assert_called_once()
+        self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
+
+    @patch('usage_monitor_for_copilot.cache.time')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='tok')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_EXTRA_USAGE_DATA)
+    def test_update_after_balance_cooldown_reads_again(self, _mock_fetch, _mock_token, mock_prepaid, mock_time):
+        """An open popup reads the balance with a usage fetch only once PREPAID_INTERVAL has passed."""
+        cache = _make_cache()
+        cache._profile = _ORG_PROFILE
+        mock_time.time.return_value = 1000.0
+        cache.update(with_prepaid=True)
+
+        # Usage fetches at the fast cadence within the interval leave the balance alone.
+        for offset in range(121, PREPAID_INTERVAL, 121):
+            mock_time.time.return_value = 1000.0 + offset
+            cache.update(with_prepaid=True)
+        self.assertEqual(mock_prepaid.call_count, 1)
+
+        mock_time.time.return_value = 1000.0 + PREPAID_INTERVAL + 121
+        cache.update(with_prepaid=True)
+
+        self.assertEqual(mock_prepaid.call_count, 2)
+
+
+# ---------------------------------------------------------------------------
+# ensure_prepaid (popup opening)
+# ---------------------------------------------------------------------------
+
+def _cache_with_extra_usage() -> UsageCache:
+    """Return a cache holding usage with extra usage enabled and a known organization."""
+    cache = _make_cache()
+    cache._profile = _ORG_PROFILE
+    cache._usage = _EXTRA_USAGE_DATA
+    cache._usage_token = 'tok'
+
+    return cache
+
+
+class TestEnsurePrepaid(unittest.TestCase):
+    """Tests for reading the prepaid credit balance when the popup opens."""
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_reads_balance(self, mock_prepaid):
+        """Opening the popup reads the balance at once and publishes it to the snapshot."""
+        cache = _cache_with_extra_usage()
+        version_before = cache.version
+
+        cache.ensure_prepaid()
+
+        mock_prepaid.assert_called_once_with('org-uuid-1')
+        self.assertEqual(cache.snapshot.prepaid, _PREPAID_BALANCE)
+        self.assertGreater(cache.version, version_before)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_does_not_fetch_usage(self, _mock_prepaid, mock_fetch):
+        """Reading the balance leaves the usage cooldown untouched, so reset alignment is unaffected."""
+        cache = _cache_with_extra_usage()
+
+        cache.ensure_prepaid()
+
+        mock_fetch.assert_not_called()
+        self.assertIsNone(cache.last_success_time)
+
+    @patch('usage_monitor_for_copilot.cache.time')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_within_cooldown_skips_request(self, mock_prepaid, mock_time):
+        """A second opening within PREPAID_INTERVAL reuses the balance; the next one after it reads again."""
+        cache = _cache_with_extra_usage()
+        mock_time.time.return_value = 1000.0
+        cache.ensure_prepaid()
+
+        mock_time.time.return_value = 1000.0 + PREPAID_INTERVAL - 1
+        cache.ensure_prepaid()
+        self.assertEqual(mock_prepaid.call_count, 1)
+
+        mock_time.time.return_value = 1000.0 + PREPAID_INTERVAL
+        cache.ensure_prepaid()
+        self.assertEqual(mock_prepaid.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', side_effect=PrepaidCreditsUnavailable())
+    def test_failed_read_on_opening_keeps_last_balance(self, mock_prepaid):
+        """Opening the popup during a 429 on the balance endpoint still shows the balance read before."""
+        cache = _cache_with_extra_usage()
+        cache._prepaid = _PREPAID_BALANCE
+        cache._prepaid_token = 'tok'
+
+        cache.ensure_prepaid()
+
+        mock_prepaid.assert_called_once()
+        self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
+        self.assertIsNotNone(cache._prepaid_read_at)
+
+    @patch('usage_monitor_for_copilot.cache.time')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_backward_clock_jump_reads_again(self, mock_prepaid, mock_time):
+        """A read timestamp in the future after a clock jump does not block the next read."""
+        cache = _cache_with_extra_usage()
+        cache._prepaid_read_at = 5000.0
+        mock_time.time.return_value = 1000.0
+
+        cache.ensure_prepaid()
+
+        mock_prepaid.assert_called_once()
+        self.assertEqual(cache._prepaid_read_at, 1000.0)
+
+    @patch('usage_monitor_for_copilot.cache.time')
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_skipped_during_rate_limit_backoff(self, mock_prepaid, mock_time):
+        """No balance request is sent against an endpoint that answered 429."""
+        cache = _cache_with_extra_usage()
+        cache._prepaid = _PREPAID_BALANCE
+        mock_time.time.return_value = 1000.0
+        cache._rate_limit_until = 1500.0
+
+        cache.ensure_prepaid()
+
+        mock_prepaid.assert_not_called()
+        self.assertEqual(cache.prepaid, _PREPAID_BALANCE)
+        self.assertIsNone(cache._prepaid_read_at)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_without_extra_usage_makes_no_request(self, mock_prepaid):
+        """Without usage data or with extra usage disabled, no request is made and the next read stays due."""
+        for usage in ({}, _SUCCESS_DATA, {**_SUCCESS_DATA, 'extra_usage': {'is_enabled': False}}):
+            with self.subTest(usage=usage):
+                cache = _cache_with_extra_usage()
+                cache._usage = usage
+
+                cache.ensure_prepaid()
+
+                mock_prepaid.assert_not_called()
+                self.assertIsNone(cache.prepaid)
+                self.assertIsNone(cache._prepaid_read_at)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_prepaid_credits', return_value=_PREPAID_BALANCE)
+    def test_waits_for_update_in_flight(self, mock_prepaid):
+        """A balance read by the update holding the lock is not read a second time."""
+        cache = _cache_with_extra_usage()
+        cache._lock.acquire()
+        opener = threading.Thread(target=cache.ensure_prepaid)
+        opener.start()
+        opener.join(0.1)
+        cache._prepaid_read_at = time.time()
+        cache._lock.release()
+        opener.join(5)
+
+        self.assertFalse(opener.is_alive())
+        mock_prepaid.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1176,6 +1605,580 @@ class TestEnsureProfileTokenChange(unittest.TestCase):
         # Third call: same token-b, should not re-fetch
         cache.ensure_profile()
         mock_profile.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# reset_offsets
+# ---------------------------------------------------------------------------
+
+class TestResetOffsets(unittest.TestCase):
+    """Seconds until each quota reset, shared by the poll loop and the manual refresh."""
+
+    _NOW = datetime(2025, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_future_and_past_resets(self) -> None:
+        """Every quota with a reset time yields one offset, negative once it has passed."""
+        usage = {
+            'five_hour': {'utilization': 50.0, 'resets_at': '2025-01-15T12:30:00+00:00'},
+            'seven_day': {'utilization': 30.0, 'resets_at': '2025-01-15T11:00:00+00:00'},
+        }
+        self.assertEqual(sorted(reset_offsets(usage, self._NOW)), [-3600.0, 1800.0])
+
+    def test_other_offsets_are_converted(self) -> None:
+        """A reset time in another UTC offset is compared as the same instant."""
+        usage = {'five_hour': {'utilization': 50.0, 'resets_at': '2025-01-15T14:00:00+02:00'}}
+        self.assertEqual(reset_offsets(usage, self._NOW), [0.0])
+
+    def test_unusable_entries_are_skipped(self) -> None:
+        """Entries of other shapes, null, malformed and timezone-naive timestamps never raise."""
+        usage = {
+            'extra_usage': {'is_enabled': True},
+            'limits': [{'resets_at': '2025-01-15T12:30:00+00:00'}],
+            'null_quota': None,
+            'no_window': {'utilization': 0.0, 'resets_at': None},
+            'empty': {'utilization': 0.0, 'resets_at': ''},
+            'malformed': {'utilization': 0.0, 'resets_at': 'not-a-date'},
+            'number': {'utilization': 0.0, 'resets_at': 1060},
+            'naive': {'utilization': 0.0, 'resets_at': '2025-01-15T12:30:00'},
+        }
+        self.assertEqual(reset_offsets(usage, self._NOW), [])
+
+    def test_empty_usage(self) -> None:
+        self.assertEqual(reset_offsets({}, self._NOW), [])
+
+
+# ---------------------------------------------------------------------------
+# Manual refresh
+# ---------------------------------------------------------------------------
+
+class _SignedInTestCase(unittest.TestCase):
+    """Base for manual refresh tests: the credentials hold a token, so every fetch is sent."""
+
+    def setUp(self) -> None:
+        token_patcher = patch('usage_monitor_for_copilot.cache.read_access_token', return_value='token-abc')
+        token_patcher.start()
+        self.addCleanup(token_patcher.stop)
+
+
+class TestManualRefreshAfterSignIn(unittest.TestCase):
+    """A lookup without a token sends nothing, so it holds back no manual refresh."""
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value=None)
+    def test_click_right_after_sign_in_is_sent(self, mock_token, mock_fetch, mock_time, mock_monotonic) -> None:
+        """An automatic poll without a token, then a sign-in: the next click fetches at once."""
+        cache = _make_cache()
+        mock_fetch.return_value = {'error': 'no token', 'auth_error': True}
+        cache.update()
+        self.assertEqual(cache.last_error, 'no token')
+
+        mock_token.return_value = 'token-new'
+        mock_fetch.return_value = _SUCCESS_DATA
+        mock_time.return_value = 1001.0
+        mock_monotonic.return_value = 501.0
+
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value={'error': 'no token', 'auth_error': True})
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value=None)
+    def test_lookup_without_token_sets_no_cooldown(self, _mock_token, _mock_fetch, _mock_time, _mock_monotonic) -> None:
+        """Neither an automatic nor a manual lookup without a token makes the button wait."""
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                cache = _make_cache()
+                cache.update(manual=manual)
+                self.assertIsNone(cache.snapshot.manual_refresh_reason)
+                self.assertIsNone(cache.snapshot.manual_refresh_retry_at)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_ERROR_DATA)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='token-abc')
+    def test_failed_send_still_sets_the_floor(self, _mock_token, mock_fetch, mock_time, mock_monotonic) -> None:
+        """A request that was sent and failed keeps the 15-second floor."""
+        cache = _make_cache()
+        cache.update()
+
+        mock_time.return_value = 1010.0
+        mock_monotonic.return_value = 510.0
+        self.assertIsNone(cache.update(manual=True).data)
+        mock_fetch.assert_called_once()
+        self.assertEqual(cache.snapshot.manual_refresh_reason, 'cooldown')
+
+
+class TestManualRefreshBackoff(_SignedInTestCase):
+    """Manual refresh observes the completion floor, send budget, and existing guards."""
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_cooldown_bypass_and_automatic_floor(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """A first manual request bypasses POLL_FAST after 15 seconds; automatic polling retains it."""
+        cache = _make_cache()
+        cache.update()
+
+        mock_time.return_value = 1015.0
+        mock_monotonic.return_value = 515.0
+        self.assertIsNone(cache.update().data)
+        self.assertEqual(mock_fetch.call_count, 1)
+
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+        self.assertEqual(cache.last_success_time, 1015.0)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    def test_manual_floor_before_and_at_boundary(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """A successful or failed automatic operation blocks manual sends for exactly 15 seconds."""
+        for data in (_SUCCESS_DATA, _ERROR_DATA):
+            with self.subTest(data=data):
+                cache = _make_cache()
+                mock_time.return_value = 1000.0
+                mock_monotonic.return_value = 500.0
+                mock_fetch.reset_mock()
+                mock_fetch.return_value = data
+                cache.update()
+
+                mock_time.return_value = 1014.999
+                mock_monotonic.return_value = 514.999
+                self.assertIsNone(cache.update(manual=True).data)
+                mock_fetch.assert_called_once()
+                self.assertEqual(cache.snapshot.manual_refresh_reason, 'cooldown')
+                self.assertEqual(cache.snapshot.manual_refresh_retry_at, 1015.0)
+
+                mock_time.return_value = 1015.0
+                mock_monotonic.return_value = 515.0
+                self.assertEqual(cache.update(manual=True).data, data)
+                self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_ERROR_DATA)
+    def test_failed_manual_send_consumes_budget_but_blocked_clicks_do_not(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """An actual failed send retains old data and uses the budget; skipped clicks do not extend it."""
+        cache = _make_cache()
+        cache._usage = _SUCCESS_DATA
+        cache._last_success_time = 800.0
+        self.assertEqual(cache.update(manual=True).data, _ERROR_DATA)
+
+        for elapsed in (1.0, 15.0, 119.999):
+            with self.subTest(elapsed=elapsed):
+                mock_time.return_value = 1000.0 + elapsed
+                mock_monotonic.return_value = 500.0 + elapsed
+                self.assertIsNone(cache.update(manual=True).data)
+                mock_fetch.assert_called_once()
+                self.assertEqual(cache.snapshot.manual_refresh_reason, 'cooldown')
+                self.assertEqual(cache.snapshot.manual_refresh_retry_at, 1120.0)
+        self.assertEqual(cache.usage, _SUCCESS_DATA)
+        self.assertEqual(cache.last_success_time, 800.0)
+        self.assertEqual(cache.last_error, 'server down')
+        self.assertEqual(cache.consecutive_errors, 1)
+        self.assertFalse(cache.refreshing)
+
+        mock_time.return_value = 1120.0
+        mock_monotonic.return_value = 620.0
+        self.assertEqual(cache.update(manual=True).data, _ERROR_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.read_access_token', side_effect=[None, 'token-abc'])
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', side_effect=[{'error': 'no token', 'auth_error': True}, _SUCCESS_DATA])
+    def test_signed_out_operation_uses_neither_floor_nor_send_budget(self, mock_fetch, _mock_token, mock_time, mock_monotonic) -> None:
+        """Missing credentials send nothing, so the click after signing in is sent at once."""
+        cache = _make_cache()
+
+        self.assertIsNotNone(cache.update(manual=True).data)
+        self.assertIsNotNone(cache.last_error)
+
+        mock_time.return_value = 1001.0
+        mock_monotonic.return_value = 501.0
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    def test_floor_starts_when_slow_attempt_completes(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """Time spent fetching does not consume the interval before another manual attempt."""
+        cache = _make_cache()
+
+        def complete_slow_fetch():
+            mock_time.return_value = 1020.0
+            mock_monotonic.return_value = 520.0
+            return _SUCCESS_DATA
+
+        mock_fetch.side_effect = complete_slow_fetch
+        cache.update()
+        mock_fetch.side_effect = None
+        mock_fetch.return_value = _SUCCESS_DATA
+
+        mock_time.return_value = 1034.999
+        mock_monotonic.return_value = 534.999
+        self.assertIsNone(cache.update(manual=True).data)
+        self.assertEqual(mock_fetch.call_count, 1)
+
+        mock_time.return_value = 1035.0
+        mock_monotonic.return_value = 535.0
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    def test_slow_manual_send_uses_start_for_budget_and_longer_gate_for_retry(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """The budget counts from send start; a later completion deadline still controls eligibility."""
+        for duration, retry_at in ((20.0, 1120.0), (110.0, 1125.0)):
+            with self.subTest(duration=duration):
+                cache = _make_cache()
+                mock_time.return_value = 1000.0
+                mock_monotonic.return_value = 500.0
+                mock_fetch.reset_mock()
+
+                def complete_slow_fetch():
+                    mock_time.return_value = 1000.0 + duration
+                    mock_monotonic.return_value = 500.0 + duration
+                    return _SUCCESS_DATA
+
+                mock_fetch.side_effect = complete_slow_fetch
+                self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+                mock_fetch.side_effect = None
+                mock_fetch.return_value = _SUCCESS_DATA
+
+                mock_time.return_value = retry_at - 0.001
+                mock_monotonic.return_value = retry_at - 500.001
+                self.assertIsNone(cache.update(manual=True).data)
+                mock_fetch.assert_called_once()
+                self.assertEqual(cache.snapshot.manual_refresh_reason, 'cooldown')
+                self.assertEqual(cache.snapshot.manual_refresh_retry_at, retry_at)
+
+                mock_time.return_value = retry_at
+                mock_monotonic.return_value = retry_at - 500.0
+                self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+                self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_ERROR_DATA)
+    def test_manual_floor_does_not_change_automatic_error_polling(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """The manual-only floor does not impose a new cooldown on automatic error retries."""
+        cache = _make_cache()
+        cache.update(manual=True)
+        mock_time.return_value = 1001.0
+        mock_monotonic.return_value = 501.0
+
+        self.assertEqual(cache.update().data, _ERROR_DATA)
+
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    def test_manual_preserves_rate_limit_backoff(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """Refresh neither bypasses nor extends a server-provided Retry-After window."""
+        cache = _make_cache()
+        cache._usage = _SUCCESS_DATA
+        mock_fetch.return_value = {'error': 'HTTP 429', 'rate_limited': True, 'retry_after': 300}
+        cache.update()
+        backoff_until = cache._rate_limit_until
+        mock_time.return_value = backoff_until - 1.0
+        mock_monotonic.return_value = backoff_until - 501.0
+
+        self.assertIsNone(cache.update(manual=True).data)
+
+        self.assertEqual(mock_fetch.call_count, 1)
+        self.assertEqual(cache._rate_limit_until, backoff_until)
+        self.assertEqual(cache.snapshot.manual_refresh_reason, 'backoff')
+        self.assertEqual(cache.snapshot.manual_refresh_retry_at, backoff_until)
+        self.assertEqual(cache.usage, _SUCCESS_DATA)
+        self.assertIsNone(cache.last_success_time)
+
+        mock_time.return_value = backoff_until
+        mock_monotonic.return_value = backoff_until - 500.0
+        mock_fetch.side_effect = None
+        mock_fetch.return_value = _SUCCESS_DATA
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_force_bypasses_manual_floor_backoff_and_reset(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """A confirmed account switch keeps force semantics even with all manual guards active."""
+        cache = _make_cache()
+        cache.update(manual=True)
+        mock_time.return_value = 1001.0
+        mock_monotonic.return_value = 501.0
+        cache._usage = {'five_hour': {'utilization': 100.0, 'resets_at': datetime.fromtimestamp(1060, timezone.utc).isoformat()}}
+        cache._rate_limit_until = 1300.0
+
+        self.assertEqual(cache.update(force=True, manual=True).data, _SUCCESS_DATA)
+
+        self.assertEqual(mock_fetch.call_count, 2)
+        mock_time.return_value = 1120.0
+        mock_monotonic.return_value = 620.0
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 3)
+
+    @patch('usage_monitor_for_copilot.cache.read_access_token', return_value='same-token')
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_manual_keeps_unchanged_failed_token_guard(self, mock_fetch, mock_token) -> None:
+        """Refresh never retries credentials already confirmed to fail authentication."""
+        cache = _make_cache()
+        cache._usage = _SUCCESS_DATA
+        cache._last_failed_token = 'same-token'
+
+        self.assertIsNone(cache.update(manual=True).data)
+
+        mock_fetch.assert_not_called()
+        self.assertEqual(cache.usage, _SUCCESS_DATA)
+        self.assertEqual(cache._last_failed_token, 'same-token')
+
+        mock_token.return_value = 'changed-token'
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        mock_fetch.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_wall_clock_change_does_not_bypass_manual_floor(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """Clock correction cannot turn a just-completed request into a permitted manual retry."""
+        cache = _make_cache()
+        cache.update()
+        mock_time.return_value = 10000.0
+        mock_monotonic.return_value = 501.0
+
+        self.assertIsNone(cache.update(manual=True).data)
+
+        self.assertEqual(mock_fetch.call_count, 1)
+        self.assertEqual(cache.snapshot.manual_refresh_reason, 'cooldown')
+        self.assertEqual(cache.snapshot.manual_refresh_retry_at, 10014.0)
+
+
+class TestManualRefreshResetProtection(_SignedInTestCase):
+    """Refreshing shortly before a quota reset preserves the scheduled confirming poll."""
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_reset_deferral_preserves_post_reset_fetch(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """T-60 refresh preserves the T+5 poll and does not consume the manual budget."""
+        cache = _make_cache()
+        cached = {'five_hour': {'utilization': 100.0, 'resets_at': datetime.fromtimestamp(1060, timezone.utc).isoformat()}}
+        cache._usage = cached
+        cache._last_success_time = 800.0
+
+        self.assertIsNone(cache.update(manual=True).data)
+
+        mock_fetch.assert_not_called()
+        self.assertEqual(cache.usage, cached)
+        self.assertEqual(cache.last_success_time, 800.0)
+        self.assertEqual(cache.snapshot.manual_refresh_reason, 'reset')
+        self.assertEqual(cache.snapshot.manual_refresh_retry_at, 1065.0)
+        self.assertFalse(cache.refreshing)
+
+        mock_time.return_value = 1065.0
+        mock_monotonic.return_value = 565.0
+        self.assertEqual(cache.update().data, _SUCCESS_DATA)
+        mock_fetch.assert_called_once()
+        self.assertEqual(cache.last_success_time, 1065.0)
+
+        mock_time.return_value = 1080.0
+        mock_monotonic.return_value = 580.0
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+        self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_reset_exactly_poll_fast_away_allows_manual_fetch(self, mock_fetch, _mock_time) -> None:
+        """Exactly POLL_FAST before a reset does not enter the protected final window."""
+        cache = _make_cache()
+        cache._usage = {'five_hour': {'utilization': 90.0, 'resets_at': datetime.fromtimestamp(1120, timezone.utc).isoformat()}}
+        cache._last_success_time = 800.0
+
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+
+        mock_fetch.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_reset_buffer_before_and_at_boundary(self, mock_fetch, _mock_time) -> None:
+        """The confirming request waits through the propagation buffer, then runs at T+5."""
+        for reset, deferred in ((1000.0, True), (995.001, True), (995.0, False), (994.0, False)):
+            with self.subTest(reset=reset):
+                mock_fetch.reset_mock()
+                cache = _make_cache()
+                cache._usage = {'five_hour': {'utilization': 100.0, 'resets_at': datetime.fromtimestamp(reset, timezone.utc).isoformat()}}
+                cache._last_success_time = 800.0
+
+                result = cache.update(manual=True)
+
+                if deferred:
+                    self.assertIsNone(result.data)
+                    mock_fetch.assert_not_called()
+                    self.assertEqual(cache.snapshot.manual_refresh_reason, 'reset')
+                    self.assertEqual(cache.snapshot.manual_refresh_retry_at, reset + 5.0)
+                else:
+                    self.assertEqual(result.data, _SUCCESS_DATA)
+                    mock_fetch.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_first_fetch_is_not_deferred_by_reset(self, mock_fetch, _mock_time) -> None:
+        """A cache without any completed success must be able to fetch initial data."""
+        cache = _make_cache()
+        cache._usage = {'five_hour': {'utilization': 100.0, 'resets_at': datetime.fromtimestamp(1060, timezone.utc).isoformat()}}
+
+        self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+
+        mock_fetch.assert_called_once()
+
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_unknown_quota_reset_is_protected(self, mock_fetch, _mock_time) -> None:
+        """A quota need not be one of the two usual windows for its reset to be protected."""
+        cache = _make_cache()
+        cache._usage = {'announced_quota': {'utilization': 12.0, 'resets_at': datetime.fromtimestamp(1060, timezone.utc).isoformat()}}
+        cache._last_success_time = 800.0
+
+        self.assertIsNone(cache.update(manual=True).data)
+
+        mock_fetch.assert_not_called()
+        self.assertEqual(cache.snapshot.manual_refresh_reason, 'reset')
+
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage', return_value=_SUCCESS_DATA)
+    def test_malformed_and_null_resets_do_not_block_refresh(self, mock_fetch, _mock_time) -> None:
+        """Absent, malformed and timezone-naive timestamps are skipped without crashing."""
+        invalid = (None, {}, [], 'not-a-quota', {'utilization': 10}, {'utilization': 10, 'resets_at': None},
+                   {'utilization': 10, 'resets_at': ''}, {'utilization': 10, 'resets_at': 'invalid'},
+                   {'utilization': 10, 'resets_at': 1060}, {'utilization': 10, 'resets_at': '1970-01-01T00:17:40'})
+        for entry in invalid:
+            with self.subTest(entry=entry):
+                mock_fetch.reset_mock()
+                cache = _make_cache()
+                cache._usage = {'five_hour': entry}
+                cache._last_success_time = 800.0
+
+                self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+
+                mock_fetch.assert_called_once()
+
+
+class TestManualRefreshCoalescing(_SignedInTestCase):
+    """Manual requests wait for existing updates without issuing a second usage request."""
+
+    @patch('usage_monitor_for_copilot.cache.time.monotonic', return_value=500.0)
+    @patch('usage_monitor_for_copilot.cache.time.time', return_value=1000.0)
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    def test_manual_waits_for_automatic_update_success_or_failure(self, mock_fetch, mock_time, mock_monotonic) -> None:
+        """Coalescing uses an in-flight automatic result and does not consume the manual budget."""
+        for data in (_SUCCESS_DATA, _ERROR_DATA):
+            with self.subTest(data=data):
+                cache = _make_cache()
+                mock_time.return_value = 1000.0
+                mock_monotonic.return_value = 500.0
+                fetch_started = threading.Event()
+                release_fetch = threading.Event()
+                manual_started = threading.Event()
+                manual_done = threading.Event()
+                results = []
+                errors = []
+
+                def blocking_fetch():
+                    fetch_started.set()
+                    if not release_fetch.wait(5):
+                        raise TimeoutError('test did not release automatic fetch')
+                    return data
+
+                def automatic_update():
+                    try:
+                        cache.update()
+                    except Exception as error:
+                        errors.append(error)
+
+                def manual_update():
+                    manual_started.set()
+                    try:
+                        results.append(cache.update(manual=True))
+                    except Exception as error:
+                        errors.append(error)
+                    finally:
+                        manual_done.set()
+
+                mock_fetch.reset_mock()
+                mock_fetch.side_effect = blocking_fetch
+                automatic = threading.Thread(target=automatic_update)
+                manual = threading.Thread(target=manual_update)
+                automatic.start()
+                try:
+                    self.assertTrue(fetch_started.wait(5))
+                    manual.start()
+                    self.assertTrue(manual_started.wait(5))
+                    self.assertFalse(manual_done.wait(0.1))
+                    self.assertTrue(cache.refreshing)
+                finally:
+                    release_fetch.set()
+                    automatic.join(5)
+                    if manual.ident is not None:
+                        manual.join(5)
+
+                self.assertFalse(automatic.is_alive())
+                self.assertFalse(manual.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 1)
+                self.assertIsNone(results[0].data)
+                mock_fetch.assert_called_once()
+                self.assertFalse(cache.refreshing)
+                self.assertEqual(cache.last_error, data.get('error'))
+
+                mock_fetch.side_effect = None
+                mock_fetch.return_value = _SUCCESS_DATA
+                mock_time.return_value = 1015.0
+                mock_monotonic.return_value = 515.0
+                self.assertEqual(cache.update(manual=True).data, _SUCCESS_DATA)
+                self.assertEqual(mock_fetch.call_count, 2)
+
+    @patch('usage_monitor_for_copilot.cache.fetch_usage')
+    def test_automatic_call_stays_nonblocking_during_manual_update(self, mock_fetch) -> None:
+        """Background polling still skips a busy cache instead of joining the manual request."""
+        cache = _make_cache()
+        fetch_started = threading.Event()
+        release_fetch = threading.Event()
+        errors = []
+
+        def blocking_fetch():
+            fetch_started.set()
+            if not release_fetch.wait(5):
+                raise TimeoutError('test did not release manual fetch')
+            return _SUCCESS_DATA
+
+        def manual_update():
+            try:
+                cache.update(manual=True)
+            except Exception as error:
+                errors.append(error)
+
+        mock_fetch.side_effect = blocking_fetch
+        manual = threading.Thread(target=manual_update)
+        manual.start()
+        try:
+            self.assertTrue(fetch_started.wait(5))
+            self.assertIsNone(cache.update().data)
+            self.assertTrue(cache.refreshing)
+        finally:
+            release_fetch.set()
+            manual.join(5)
+
+        self.assertFalse(manual.is_alive())
+        self.assertEqual(errors, [])
+        mock_fetch.assert_called_once()
 
 
 if __name__ == '__main__':

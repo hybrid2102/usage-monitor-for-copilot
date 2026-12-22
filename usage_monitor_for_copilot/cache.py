@@ -12,16 +12,37 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
-from .api import fetch_prepaid_credits, fetch_profile, fetch_usage, read_access_token
+from .api import PrepaidCreditsUnavailable, fetch_prepaid_credits, fetch_profile, fetch_usage, read_access_token
 from .copilot_cli import RefreshResult, refresh_token
-from .settings import MAX_BACKOFF, POLL_FAST, POLL_INTERVAL
+from .forecast import record_activity, record_samples
+from .settings import FORECAST_CHART, MAX_BACKOFF, POLL_FAST, POLL_INTERVAL
 
-__all__ = ['CacheSnapshot', 'UpdateResult', 'UsageCache']
+__all__ = ['CacheSnapshot', 'MANUAL_REFRESH_INTERVAL', 'MAX_RETRY_AFTER', 'PREPAID_INTERVAL', 'RESET_BUFFER', 'UpdateResult', 'UsageCache', 'reset_offsets']
 
 log = logging.getLogger(__name__)
+
+# Seconds after a reset at which to place the confirming poll.  A small buffer
+# absorbs minor timing differences (clocks, caches, server-side propagation).
+RESET_BUFFER = 5
+
+# Seconds a manual refresh waits after the latest usage request finished, so a
+# double click does not send a second request.
+MANUAL_REFRESH_INTERVAL = 15
+
+# Seconds between two reads of the prepaid credit balance.  It changes only
+# when extra usage is spent or credits are bought, and every read is a request
+# against the same per-account rate limit as the usage fetch.
+PREPAID_INTERVAL = 15 * 60
+
+# Longest server ``Retry-After`` that is honored.  The usage endpoint answers a
+# 429 with a lockout of about an hour, and every request before it ends fails.
+MAX_RETRY_AFTER = 60 * 60
+
+_PLAN_LOG_KEYS = ('organization_type', 'rate_limit_tier', 'plan_display_name')
 
 
 @dataclass(frozen=True)
@@ -35,6 +56,10 @@ class CacheSnapshot:
     refreshing: bool
     last_error: str | None
     version: int
+    history: dict[str, dict[str, Any]] = field(default_factory=dict)
+    activity: dict[str, dict[str, tuple[float, ...]]] = field(default_factory=dict)
+    manual_refresh_reason: str | None = None
+    manual_refresh_retry_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +101,13 @@ class UsageCache:
         self._profile: dict[str, Any] | None = None
         self._profile_token: str | None = None
         self._prepaid: dict[str, Any] | None = None
+        self._prepaid_token: str | None = None
+        self._prepaid_read_at: float | None = None
+        # Readings of the current quota windows, kept in memory only and
+        # recorded only while the forecast chart is enabled.
+        self._history: dict[str, dict[str, Any]] = {}
+        # Hours of the day in which usage grew, learned from that log.
+        self._activity: dict[str, dict[str, tuple[float, ...]]] = {}
         self._last_success_time: float | None = None
         self._refreshing = False
         self._last_error: str | None = None
@@ -83,6 +115,8 @@ class UsageCache:
         self._consecutive_errors = 0
         self._last_failed_token: str | None = None
         self._rate_limit_until: float = 0
+        self._last_attempt_monotonic: float | None = None
+        self._last_manual_monotonic: float | None = None
 
     # Public properties
 
@@ -97,7 +131,7 @@ class UsageCache:
 
     @property
     def prepaid(self) -> dict[str, Any] | None:
-        """Prepaid credit balance from the last successful fetch, or None."""
+        """Prepaid credit balance from the last read for the current token, or None."""
         return self._prepaid
 
     @property
@@ -130,6 +164,7 @@ class UsageCache:
     def snapshot(self) -> CacheSnapshot:
         """Return a consistent snapshot for the popup to display."""
         with self._state_lock:
+            reason, retry_at = self._manual_refresh_state(time.time())
             return CacheSnapshot(
                 usage=self._usage,
                 profile=self._profile,
@@ -138,6 +173,10 @@ class UsageCache:
                 refreshing=self._refreshing,
                 last_error=self._last_error,
                 version=self._version,
+                history=self._history,
+                activity=self._activity,
+                manual_refresh_reason=reason,
+                manual_refresh_retry_at=retry_at,
             )
 
     # Public methods
@@ -182,9 +221,32 @@ class UsageCache:
                 self._profile = profile
                 self._profile_token = current_token
                 self._version += 1
-            log.info('fetch_profile -> %s', 'OK' if profile else 'failed')
+            log.info('fetch_profile -> %s', _profile_log_summary(profile))
 
-    def update(self, *, force: bool = False) -> UpdateResult:
+    def ensure_prepaid(self) -> None:
+        """Read the prepaid credit balance unless it was read within ``PREPAID_INTERVAL`` (thread-safe).
+
+        Called when the popup opens.  The balance is shown nowhere else, so
+        the background polling does not keep it current, and a popup whose
+        usage data is still within the cooldown would otherwise show a
+        balance from its previous opening.  Waits for an update in flight,
+        which may read the balance itself, and skips the request during a
+        rate-limit backoff.
+        """
+        if not self._prepaid_due():
+            return
+
+        with self._lock:
+            if not self._prepaid_due():
+                return
+
+            if time.time() < self._rate_limit_until:
+                log.debug('ensure_prepaid skipped (rate-limit backoff, %.0fs remaining)', self._rate_limit_until - time.time())
+                return
+
+            self._refresh_prepaid(self._usage, self._usage_token)
+
+    def update(self, *, force: bool = False, manual: bool = False, with_prepaid: bool = False) -> UpdateResult:
         """Fetch usage data with lock and cooldown protection.
 
         Parameters
@@ -196,6 +258,15 @@ class UsageCache:
             selected account has no polling history, so it cannot be the
             source of a rate limit those throttles guard against.  The
             update lock is still honored, so concurrent fetches never run.
+        manual : bool
+            Wait for any in-progress request, then refresh only outside the
+            reset window and both manual cooldowns. Retain rate-limit backoff.
+        with_prepaid : bool
+            When True, a successful fetch also reads the prepaid credit
+            balance, unless it was read within the last ``PREPAID_INTERVAL``
+            seconds.  Set only while the popup is open, the one place the
+            balance is shown, so polling in the background costs a single
+            request per cycle.
 
         Returns
         -------
@@ -204,18 +275,50 @@ class UsageCache:
             when the call was skipped.  If a token refresh was
             attempted, ``token_refresh`` carries the outcome.
         """
-        if not self._lock.acquire(blocking=False):
+        if not self._lock.acquire(blocking=manual):
             log.debug('update skipped (another update in progress)')
             return UpdateResult(data=None)
 
         try:
-            return self._update_locked(force=force)
+            return self._update_locked(manual=manual, force=force, with_prepaid=with_prepaid)
         finally:
             self._lock.release()
 
     # Private helpers
 
-    def _update_locked(self, *, force: bool = False) -> UpdateResult:
+    def _manual_refresh_state(self, now: float) -> tuple[str | None, float | None]:
+        """Return the reason and retry time for a withheld manual request.
+
+        The caller holds ``_state_lock``.  Both cooldowns use monotonic
+        time, so a clock correction cannot shorten them.
+
+        Returns
+        -------
+        tuple[str | None, float | None]
+            ``'backoff'``, ``'reset'`` or ``'cooldown'`` with the wall-clock
+            time at which a manual request is allowed again, or
+            ``(None, None)`` when it is allowed now.
+        """
+        if now < self._rate_limit_until:
+            return 'backoff', self._rate_limit_until
+
+        if self._last_success_time is not None:
+            offsets = reset_offsets(self._usage, datetime.fromtimestamp(now, timezone.utc))
+            protected = [offset for offset in offsets if -RESET_BUFFER < offset < POLL_FAST]
+            if protected:
+                return 'reset', now + max(protected) + RESET_BUFFER
+
+        monotonic_now = time.monotonic()
+        remaining = 0.0
+        if self._last_attempt_monotonic is not None:
+            remaining = MANUAL_REFRESH_INTERVAL - (monotonic_now - self._last_attempt_monotonic)
+        if self._last_manual_monotonic is not None:
+            remaining = max(remaining, POLL_FAST - (monotonic_now - self._last_manual_monotonic))
+        if remaining > 0:
+            return 'cooldown', now + remaining
+        return None, None
+
+    def _update_locked(self, *, manual: bool = False, force: bool = False, with_prepaid: bool = False) -> UpdateResult:
         """Execute the actual update while holding ``_lock``."""
         # Clamp epoch-based throttle state after a backward clock jump
         # (manual correction, NTP step, VM restore) - otherwise cooldown and
@@ -224,16 +327,23 @@ class UsageCache:
         now = time.time()
         if self._last_success_time is not None and now < self._last_success_time:
             self._last_success_time = now - POLL_FAST
-        if self._rate_limit_until - now > MAX_BACKOFF:
-            self._rate_limit_until = now + MAX_BACKOFF
+        if self._rate_limit_until - now > _backoff_ceiling():
+            self._rate_limit_until = now + _backoff_ceiling()
 
-        if not force and self._last_success_time is not None and time.time() - self._last_success_time < POLL_FAST:
+        if not (force or manual) and self._last_success_time is not None and time.time() - self._last_success_time < POLL_FAST:
             log.debug('update skipped (cooldown, %.0fs remaining)', POLL_FAST - (time.time() - self._last_success_time))
             return UpdateResult(data=None)
 
         if not force and time.time() < self._rate_limit_until:
             log.debug('update skipped (rate-limit backoff, %.0fs remaining)', self._rate_limit_until - time.time())
             return UpdateResult(data=None)
+
+        if manual and not force:
+            with self._state_lock:
+                reason, _retry_at = self._manual_refresh_state(now)
+            if reason is not None:
+                log.debug('manual update deferred (%s)', reason)
+                return UpdateResult(data=None)
 
         if self._last_failed_token is not None:
             if read_access_token() == self._last_failed_token:
@@ -246,16 +356,23 @@ class UsageCache:
             self._version += 1
 
         try:
-            return self._fetch_and_process()
+            return self._fetch_and_process(manual=manual and not force, with_prepaid=with_prepaid)
         except Exception:
             with self._state_lock:
                 self._refreshing = False
+                self._last_attempt_monotonic = time.monotonic()
                 self._version += 1
             raise
 
-    def _fetch_and_process(self) -> UpdateResult:
+    def _fetch_and_process(self, *, manual: bool = False, with_prepaid: bool = False) -> UpdateResult:
         """Fetch usage data and process the response."""
         token_before = read_access_token()
+        previous_manual = self._last_manual_monotonic
+        if manual:
+            # Counted without looking at the token, which is always None: the
+            # Copilot CLI exposes no marker.
+            with self._state_lock:
+                self._last_manual_monotonic = time.monotonic()
         log.info('fetch_usage started')
         data = fetch_usage()
 
@@ -276,6 +393,12 @@ class UsageCache:
 
             with self._state_lock:
                 self._refreshing = False
+                if data.get('auth_error'):
+                    # A signed-out lookup counts for neither manual cooldown -
+                    # a click right after signing in must go through.
+                    self._last_manual_monotonic = previous_manual
+                else:
+                    self._last_attempt_monotonic = time.monotonic()
                 self._version += 1
             return UpdateResult(data=data, token_refresh=token_refresh)
 
@@ -285,47 +408,76 @@ class UsageCache:
         # naming specific fields.
         quota_count = sum(1 for value in data.values() if isinstance(value, dict) and 'utilization' in value)
         log.info('fetch_usage -> OK (%d quota field(s))', quota_count)
-        self._record_success(data, token_before, self._fetch_prepaid_balance(data))
+        self._record_success(data, token_before)
+        if with_prepaid and self._prepaid_due():
+            self._refresh_prepaid(data, token_before)
+
         return UpdateResult(data=data, token=token_before)
 
-    def _fetch_prepaid_balance(self, usage: dict[str, Any]) -> dict[str, Any] | None:
-        """Return the prepaid credit balance for the current organization.
+    def _prepaid_due(self) -> bool:
+        """Whether the last balance read is ``PREPAID_INTERVAL`` or more seconds old.
 
-        Read only while extra usage is enabled, which the popup requires to
-        render the balance at all, so an account that can never show it does
-        not pay for reading it.  The request runs in the same cycle as the
-        usage fetch and therefore inherits the cooldown, the 429 backoff and
-        the adaptive cadence of ``_update_locked``.  The balance is
-        supplementary: without a known organization uuid, or on any failure,
-        it stays None and the usage result is unaffected.
+        A read timestamp in the future (backward clock jump) counts as due,
+        so the cooldown cannot block reads until the clock catches up.
+        """
+        if self._prepaid_read_at is None:
+            return True
+
+        elapsed = time.time() - self._prepaid_read_at
+
+        return not 0 <= elapsed < PREPAID_INTERVAL
+
+    def _refresh_prepaid(self, usage: dict[str, Any], token: str | None) -> None:
+        """Read and store the prepaid credit balance for the current organization.
+
+        The caller holds ``_lock``.  Read only while extra usage is enabled,
+        which the popup requires to render the balance at all, so an account
+        that can never show it does not pay for reading it.  The balance is
+        supplementary: without a known organization uuid, or when the read
+        returns nothing, it is None and the usage result is unaffected.  A
+        read that fails without an answer about the balance
+        (``PrepaidCreditsUnavailable``) keeps the balance last read with the
+        same token, so a passing error such as a 429 does not take it off the
+        popup.
 
         Parameters
         ----------
         usage : dict
-            Successful usage response of the current cycle.
+            Latest successful usage response.
+        token : str or None
+            Access token *usage* was fetched with, which the balance is
+            stored against.
         """
-        if not (usage.get('extra_usage') or {}).get('is_enabled'):
-            return None
-
+        prepaid = None
         org_uuid = ((self._profile or {}).get('organization') or {}).get('uuid')
-        if not org_uuid:
-            return None
+        if (usage.get('extra_usage') or {}).get('is_enabled') and org_uuid:
+            log.info('fetch_prepaid_credits started')
+            try:
+                prepaid = fetch_prepaid_credits(org_uuid)
+                log.info('fetch_prepaid_credits -> %s', 'OK' if prepaid else 'no balance')
+            except PrepaidCreditsUnavailable:
+                log.warning('fetch_prepaid_credits -> failed, keeping the last balance')
+                if token == self._prepaid_token:
+                    prepaid = self._prepaid
+            self._prepaid_read_at = time.time()
 
-        prepaid = fetch_prepaid_credits(org_uuid)
-        log.debug('fetch_prepaid_credits -> %s', 'OK' if prepaid else 'unavailable')
-
-        return prepaid
+        with self._state_lock:
+            self._prepaid = prepaid
+            self._prepaid_token = token
+            self._version += 1
 
     def _apply_rate_limit_backoff(self, data: dict[str, Any]) -> None:
         """Arm the 429 backoff window from a rate-limited error response.
 
         Uses the server's ``Retry-After`` when present (clamped between
-        ``POLL_INTERVAL`` and ``MAX_BACKOFF``), otherwise an exponential
-        backoff based on the consecutive error count.
+        ``POLL_INTERVAL`` and ``_backoff_ceiling()``), otherwise an
+        exponential backoff based on the consecutive error count, capped at
+        ``MAX_BACKOFF``.  Retrying before the server's time has run out only
+        adds failed requests.
         """
         retry_after = data.get('retry_after')
         if retry_after is not None and retry_after > 0:
-            delay = min(max(retry_after, POLL_INTERVAL), MAX_BACKOFF)
+            delay = min(max(retry_after, POLL_INTERVAL), _backoff_ceiling())
         else:
             delay = min(POLL_INTERVAL * (2 ** max(self._consecutive_errors - 1, 0)), MAX_BACKOFF)
         self._rate_limit_until = time.time() + delay
@@ -350,8 +502,28 @@ class UsageCache:
                 error += f'\n{server_msg}'
             self._last_error = error
 
-    def _record_success(self, data: dict[str, Any], token: str | None, prepaid: dict[str, Any] | None) -> None:
+    def restart_history(self) -> None:
+        """Start the reading log and the activity profile over, after an account switch.
+
+        Readings of the previous account must not continue into the new
+        account's curve, nor shape its projection.  A similar reset time and
+        an equal or higher utilization look like the same window to
+        ``record_samples()``.
+        """
+        if not FORECAST_CHART:
+            return
+
+        with self._state_lock:
+            self._history = record_samples({}, self._usage, self._last_success_time or time.time())
+            self._activity = {}
+            self._version += 1
+
+    def _record_success(self, data: dict[str, Any], token: str | None) -> None:
         """Apply common state updates after a successful API response.
+
+        A balance read with a different token may belong to another account,
+        so it is dropped rather than shown next to this account's usage, and
+        the next read is due at once.
 
         Parameters
         ----------
@@ -359,9 +531,6 @@ class UsageCache:
             Successful API response.
         token : str or None
             Access token that was in effect when the request was sent.
-        prepaid : dict or None
-            Prepaid credit balance fetched in the same cycle, or None when
-            unavailable.
         """
         # _usage is always reassigned (never mutated in place), so existing
         # CacheSnapshot references remain valid after this update.
@@ -369,15 +538,24 @@ class UsageCache:
             self._consecutive_errors = 0
             self._last_error = None
             self._last_success_time = time.time()
+            # Reassigned, never mutated in place, like _usage below.  Only the
+            # forecast chart reads the log, so without it nothing is recorded.
+            if FORECAST_CHART:
+                previous_history = self._history
+                self._history = record_samples(previous_history, data, self._last_success_time)
+                self._activity = record_activity(self._activity, previous_history, self._history)
             self._rate_limit_until = 0
             self._last_failed_token = None
             self._usage = data
             self._usage_token = token
-            self._prepaid = prepaid
+            if token != self._prepaid_token:
+                self._prepaid = None
+                self._prepaid_read_at = None
             self._refreshing = False
+            self._last_attempt_monotonic = time.monotonic()
             self._version += 1
 
-    def _try_token_refresh(self, token_before: str | None) -> tuple[RefreshResult | None, dict[str, Any] | None]:
+    def _try_token_refresh(self, token_before: str | None, *, with_prepaid: bool = False) -> tuple[RefreshResult | None, dict[str, Any] | None]:
         """Obtain a working access token after a 401 and retry the usage fetch.
 
         If the credentials already hold a different token - the user
@@ -390,6 +568,9 @@ class UsageCache:
         ----------
         token_before : str or None
             The token that was used for the failed request.
+        with_prepaid : bool
+            Read the prepaid credit balance after a successful retry, as
+            ``update()`` does after a successful fetch.
 
         Returns
         -------
@@ -421,7 +602,10 @@ class UsageCache:
         data = fetch_usage()
         if 'error' not in data:
             log.info('retry -> OK')
-            self._record_success(data, current_token, self._fetch_prepaid_balance(data))
+            self._record_success(data, current_token)
+            if with_prepaid and self._prepaid_due():
+                self._refresh_prepaid(data, current_token)
+
             return result, data
 
         log.warning('retry -> error: %s', data['error'])
@@ -432,3 +616,58 @@ class UsageCache:
             self._apply_rate_limit_backoff(data)
 
         return result, data
+
+
+def reset_offsets(usage: dict[str, Any], now: datetime) -> list[float]:
+    """Return the seconds until each quota reset in a usage response.
+
+    Parameters
+    ----------
+    usage : dict
+        Usage API response.  Entries without a parsable ``resets_at`` are
+        skipped, so a field of any other shape never raises.
+    now : datetime
+        Timezone-aware current time.
+
+    Returns
+    -------
+    list[float]
+        One offset per quota with a reset time, negative once it has passed.
+    """
+    offsets = []
+    for entry in usage.values():
+        if not isinstance(entry, dict) or not entry.get('resets_at'):
+            continue
+        try:
+            # The subtraction stays inside the guard: a timestamp without a
+            # UTC offset parses fine and only fails when subtracted.
+            reset_time = datetime.fromisoformat(entry['resets_at'])
+            offsets.append((reset_time - now).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    return offsets
+
+
+def _backoff_ceiling() -> float:
+    """Longest backoff the cache arms: the server's ``Retry-After`` up to ``MAX_RETRY_AFTER``, never below ``MAX_BACKOFF``."""
+    return max(MAX_BACKOFF, MAX_RETRY_AFTER)
+
+
+def _profile_log_summary(profile: dict[str, Any] | None) -> str:
+    """Return the outcome of a profile fetch for the log, with the plan identifiers on success.
+
+    The identifiers say which plan the API reports, so a wrong plan name in
+    the popup can be traced from a ``--verbose`` log.  None of them is
+    personal data; ``repr`` keeps a ``null`` apart from an empty string.
+    """
+    if not profile:
+        return 'failed'
+
+    organization = profile.get('organization') if isinstance(profile, dict) else None
+    if not isinstance(organization, dict):
+        return 'OK'
+
+    identifiers = ', '.join(f'{key}={organization.get(key)!r}' for key in _PLAN_LOG_KEYS)
+
+    return f'OK ({identifiers})'

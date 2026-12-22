@@ -13,6 +13,10 @@ Unofficial system-tray monitor for GitHub Copilot usage quotas, available for Wi
 - Usage percentages and desktop notifications when a quota crosses a configured threshold
 - GitHub Copilot CLI version
 - Configurable popup, tray fields, autostart, and local event commands
+- **Refresh now** button in the popup and entry in the tray menu
+- Optional [forecast chart](docs/configuration.md#forecast-chart) that shows where your pace leads by the reset
+- Optional [work-hour pacing](docs/configuration.md#work-hour-pacing), so nights and weekends do not count against you
+- Optional [MCP server](docs/mcp-server.md) that lets Copilot check your remaining quota before expensive work
 - Short retries and privacy-safe messages for transient Copilot CLI failures
 
 ## Privacy-first integration
@@ -52,7 +56,7 @@ python -m compileall -q usage_monitor_for_copilot
 python build.py
 ```
 
-See [configuration](docs/configuration.md), [event commands](docs/event-commands.md), [Copilot CLI integration](docs/api-reference.md), and [contributing](CONTRIBUTING.md).
+See [configuration](docs/configuration.md), [event commands](docs/event-commands.md), [MCP server](docs/mcp-server.md), [Copilot CLI integration](docs/api-reference.md), and [contributing](CONTRIBUTING.md).
 
 ## Current limitations
 

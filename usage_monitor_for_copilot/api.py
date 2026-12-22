@@ -37,7 +37,7 @@ from .platforms import no_window_kwargs
 
 __all__ = [
     'CopilotServerClient', 'CopilotServerError', 'api_headers', 'cli_cache_home', 'close_client', 'encode_frame',
-    'fetch_prepaid_credits', 'fetch_profile', 'fetch_usage', 'is_authenticated',
+    'PrepaidCreditsUnavailable', 'fetch_prepaid_credits', 'fetch_profile', 'fetch_usage', 'is_authenticated',
     'monthly_reset_at', 'normalize_quota_snapshots', 'read_access_token', 'read_frame',
 ]
 
@@ -497,6 +497,10 @@ def fetch_usage() -> dict[str, Any]:
         }
     finally:
         _CLIENT.close()
+
+
+class PrepaidCreditsUnavailable(Exception):
+    """Compatibility hook for the shared cache; never raised, because no separate balance request exists."""
 
 
 def fetch_prepaid_credits(_org_uuid: Any) -> None:

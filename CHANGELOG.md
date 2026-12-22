@@ -2,6 +2,33 @@
 
 All notable changes to Usage Monitor for Copilot are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Brings over the changes of Usage Monitor for Claude 1.23.0 to 1.28.0 that apply to Copilot.
+
+### Added
+
+- **Refresh now** button in the detail popup and entry in the tray menu.
+- [Forecast chart](docs/configuration.md#forecast-chart) (`forecast_chart`): shows your usage so far and where your pace leads by the reset, based on the hours in which you usually use Copilot.
+- [Work-hour pacing](docs/configuration.md#work-hour-pacing) (`active_schedule`): the time marker, warning color, and time-aware alerts count only your working hours.
+- [MCP server](docs/mcp-server.md) (`mcp_server`): Copilot can check your remaining quota before it starts expensive work.
+- `popup_fields` accepts exclusions such as `"-chat"`.
+- `build.py` can code sign the executable when a certificate is configured.
+
+### Changed
+
+- The tray tooltip no longer shows reset times, which stay in the detail popup. A quota that is not available gives its place in the tooltip and the tray icon to the next quota of the popup.
+- During a rate limit the tray icon keeps the last numbers, and the app waits as long as the server asks, up to one hour.
+- A pinned popup no longer keeps the normal polling cadence while nobody is at the computer.
+- On KDE Plasma, a left-click on the tray icon opens the detail popup.
+
+### Fixed
+
+- On Windows, keystrokes in other apps no longer go missing while the detail popup is open.
+- On Windows, the detail popup opens again after the app has been running for a long time, and is no longer cut off when the text size is above 100%.
+- On Windows, notifications show the app logo instead of the live tray icon, and a long tooltip no longer stops all updates.
+- On Linux, the detail popup opens above a bottom panel, is no longer cut off at fractional scales, and no longer leaves about 200 MB behind each time it opens.
+
 ## [0.3.3] - 2026-10-26
 
 ### Fixed

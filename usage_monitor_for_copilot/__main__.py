@@ -35,6 +35,17 @@ if _config_dir is not None:
         sys.exit(1)
     os.environ['COPILOT_HOME'] = str(_config_path.resolve())
 
+# --mcp turns this process into the MCP server an MCP client such as Copilot
+# Desktop starts: no tray, no window, no single-instance guard, and nothing but
+# MCP messages on stdout. It passes them on to the running tray application of
+# the same --config-dir, so it must follow the block above and precede every
+# console and GUI setup below.
+if '--mcp' in sys.argv:
+    from usage_monitor_for_copilot.mcp_bridge import run_stdio_bridge
+    if sys.stdin is None or sys.stdout is None:
+        sys.exit(1)
+    sys.exit(run_stdio_bridge(sys.stdin.buffer, sys.stdout.buffer))
+
 # In frozen builds (console=False), stdout/stderr go nowhere.
 # --verbose attaches a console so diagnostics are visible.
 if _verbose and getattr(sys, 'frozen', False):
@@ -56,6 +67,8 @@ import webview  # type: ignore[import-untyped]  # no type stubs available
 from usage_monitor_for_copilot.app import UsageMonitorForCopilot, crash_log
 from usage_monitor_for_copilot.platforms import register_notification_identity
 from usage_monitor_for_copilot.platforms.instance import ensure_single_instance, release_instance_lock
+from usage_monitor_for_copilot.platforms.popup import PREWARM_WINDOW
+from usage_monitor_for_copilot.popup import PopupWindowCache
 
 if _verbose:
     logging.basicConfig(
@@ -65,6 +78,7 @@ if _verbose:
     )
 
 _result: dict = {}
+_notification_identity_registered = False
 
 
 def _verbose_step(label: str) -> None:
@@ -73,7 +87,7 @@ def _verbose_step(label: str) -> None:
         print(f'  [startup] {label}', flush=True)
 
 
-def _run_app() -> None:
+def _run_app(popup_windows: PopupWindowCache | None) -> None:
     """Run the tray application in a background thread (called by webview)."""
     try:
         if _verbose:
@@ -81,7 +95,7 @@ def _run_app() -> None:
             print_runtime_diagnostics()
 
         _verbose_step('UsageMonitorForCopilot()...')
-        app = UsageMonitorForCopilot()
+        app = UsageMonitorForCopilot(notification_identity_registered=_notification_identity_registered, popup_windows=popup_windows)
         _verbose_step('UsageMonitorForCopilot()... OK')
 
         _verbose_step('app.run...')
@@ -91,7 +105,7 @@ def _run_app() -> None:
         _verbose_step(f'CRASH: {traceback.format_exc()}')
         crash_log(traceback.format_exc())
     finally:
-        # Destroy all webview windows (keeper + any open popups) so
+        # Destroy the keeper and popup window so
         # webview.start() on the main thread returns.
         for win in list(webview.windows):
             try:
@@ -110,17 +124,22 @@ try:
     # Give notifications a fixed logo instead of the live tray icon.
     # Must run before any window is created (AppUserModelID requirement).
     _verbose_step('register_notification_identity...')
-    register_notification_identity()
+    _notification_identity_registered = register_notification_identity()
+    _verbose_step(f'register_notification_identity... {"OK" if _notification_identity_registered else "not registered, using tray balloons"}')
 
     # pywebview requires the main thread for its GUI event loop.
     # A persistent hidden window keeps the loop alive while the
     # tray app and popup windows are managed in background threads.
     _verbose_step('webview.create_window...')
     webview.create_window('', html='', hidden=True)
+    popup_windows = None
+    if PREWARM_WINDOW:
+        popup_windows = PopupWindowCache()
+        popup_windows.prewarm()
     _verbose_step('webview.create_window... OK')
 
     _verbose_step('webview.start...')
-    webview.start(func=_run_app)
+    webview.start(func=_run_app, args=(popup_windows,))
     _verbose_step('webview.start returned')
 
     app = _result.get('app')

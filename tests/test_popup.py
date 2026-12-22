@@ -7,18 +7,23 @@ and _init_config.
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from usage_monitor_for_copilot.cache import CacheSnapshot
-from usage_monitor_for_copilot.popup import UsagePopup, _init_config, _snapshot_to_dict, _usage_entries
+from usage_monitor_for_copilot.popup import (
+    PopupWindowCache, UsagePopup, _init_config, _readable_identifier, _snapshot_to_dict, _usage_entries, new_window_cache,
+)
 
 
 def _snap(
     usage=None, profile=None, prepaid=None, last_success_time=None,
-    refreshing=False, last_error=None, version=1,
+    refreshing=False, last_error=None, version=1, manual_refresh_reason=None, manual_refresh_retry_at=None,
 ) -> CacheSnapshot:
     """Build a CacheSnapshot with convenient defaults."""
     return CacheSnapshot(
@@ -29,6 +34,8 @@ def _snap(
         refreshing=refreshing,
         last_error=last_error,
         version=version,
+        manual_refresh_reason=manual_refresh_reason,
+        manual_refresh_retry_at=manual_refresh_retry_at,
     )
 
 
@@ -161,6 +168,58 @@ class TestUsageEntries(unittest.TestCase):
 class TestSnapshotToDict(unittest.TestCase):
     """Tests for _snapshot_to_dict - converts CacheSnapshot to popup JSON."""
 
+    # -- forecast chart --
+
+    def _chart_usage(self):
+        resets_at = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        return resets_at, {
+            'five_hour': None,
+            'seven_day': {'utilization': 50.0, 'resets_at': resets_at},
+            'seven_day_sonnet': {'utilization': 10.0, 'resets_at': resets_at},
+        }
+
+    def _charts(self, snap):
+        return {entry['key']: entry['chart'] for entry in _snapshot_to_dict(snap, installations=[])['usage']}
+
+    def test_bar_is_the_default(self):
+        """Without the setting no entry carries a chart."""
+        _, usage = self._chart_usage()
+        with patch('usage_monitor_for_copilot.popup.FORECAST_CHART', False):
+            charts = self._charts(_snap(usage=usage))
+        self.assertEqual(charts, {'seven_day': None, 'seven_day_sonnet': None})
+
+    def test_chart_replaces_bar_of_icon_top_field(self):
+        """The setting gives a chart only to the quota the tray icon shows as its number."""
+        _, usage = self._chart_usage()
+        with patch('usage_monitor_for_copilot.popup.FORECAST_CHART', True), patch('usage_monitor_for_copilot.popup.ICON_FIELDS', ['five_hour', 'seven_day_sonnet']):
+            charts = self._charts(_snap(usage=usage))
+        self.assertIsNone(charts['seven_day'])
+        self.assertIsNotNone(charts['seven_day_sonnet'])
+
+    def test_no_separate_forecast_payload(self):
+        """The chart lives in its usage entry; there is no section of its own."""
+        _, usage = self._chart_usage()
+        with patch('usage_monitor_for_copilot.popup.FORECAST_CHART', True):
+            result = _snapshot_to_dict(_snap(usage=usage), installations=[])
+        self.assertNotIn('forecast', result)
+
+    def test_chart_uses_snapshot_history(self):
+        """Readings logged in the snapshot become the measured line."""
+        now = datetime.now(timezone.utc)
+        resets_at, usage = self._chart_usage()
+        history = {'seven_day': {'resets_at': resets_at, 'samples': (((now - timedelta(days=1)).timestamp(), 20.0),)}}
+        snap = CacheSnapshot(usage=usage, profile=None, prepaid=None, last_success_time=None, refreshing=False, last_error=None, version=1, history=history)
+        with patch('usage_monitor_for_copilot.popup.FORECAST_CHART', True), patch('usage_monitor_for_copilot.popup.ICON_FIELDS', ['seven_day', 'five_hour']):
+            charts = self._charts(snap)
+        self.assertEqual([y for _, y in charts['seven_day']['actual']], [0.0, 20.0, 50.0])
+
+    def test_quota_without_period_keeps_its_bar(self):
+        """A code-named quota in the icon's top slot has no period, so it stays a bar."""
+        usage = {'iguana_necktie': {'utilization': 5.0, 'resets_at': '2026-11-05T07:59:00+00:00'}}
+        with patch('usage_monitor_for_copilot.popup.FORECAST_CHART', True), patch('usage_monitor_for_copilot.popup.ICON_FIELDS', ['iguana_necktie', 'five_hour']):
+            charts = self._charts(_snap(usage=usage))
+        self.assertEqual(charts, {'iguana_necktie': None})
+
     # -- profile --
 
     def test_no_profile(self):
@@ -178,6 +237,61 @@ class TestSnapshotToDict(unittest.TestCase):
         self.assertEqual(result['profile']['email'], 'test@example.com')
         self.assertEqual(result['profile']['plan'], 'Pro Team')
 
+    def test_plan_display_name_wins_over_organization_type(self):
+        """A display name takes precedence over the internal plan type."""
+        organization = {'organization_type': 'copilot_max', 'rate_limit_tier': 'default_copilot_max_20x', 'plan_display_name': 'Ultra'}
+        result = _snapshot_to_dict(_snap(profile={'organization': organization}), installations=[])
+        self.assertEqual(result['profile']['plan'], 'Ultra')
+
+    def test_plan_display_name_is_stripped(self):
+        result = _snapshot_to_dict(_snap(profile={'organization': {'plan_display_name': '  Ultra '}}), installations=[])
+        self.assertEqual(result['profile']['plan'], 'Ultra')
+
+    def test_unusable_plan_display_name_falls_back_to_organization_type(self):
+        """A null, blank or non-string display name keeps the formatted organization type."""
+        for display_name in (None, '', '   ', 42, ['Ultra'], {'name': 'Ultra'}):
+            with self.subTest(display_name=display_name):
+                organization = {'organization_type': 'copilot_max', 'plan_display_name': display_name}
+                result = _snapshot_to_dict(_snap(profile={'organization': organization}), installations=[])
+                self.assertEqual(result['profile']['plan'], 'Copilot Max')
+
+    def test_non_string_organization_type_gives_empty_plan(self):
+        """A null or non-string organization type without a display name hides the plan instead of crashing."""
+        for organization_type in (None, 7, ['copilot_max']):
+            with self.subTest(organization_type=organization_type):
+                result = _snapshot_to_dict(_snap(profile={'organization': {'organization_type': organization_type}}), installations=[])
+                self.assertEqual(result['profile']['plan'], '')
+
+    def test_plan_details_list_raw_identifiers(self):
+        """The tooltip carries the internal identifiers behind the shown plan name."""
+        organization = {'organization_type': 'copilot_max', 'rate_limit_tier': 'default_copilot_max_20x', 'plan_display_name': 'Ultra'}
+        result = _snapshot_to_dict(_snap(profile={'organization': organization}), installations=[])
+        self.assertEqual(result['profile']['plan_details'], 'Organization Type: Copilot Max\nRate Limit Tier: Default Copilot Max 20x')
+
+    def test_readable_identifier(self):
+        """Underscores become spaces and each word starts upper-case, without changing the rest of the word."""
+        cases = {
+            'default_copilot_max_20x': 'Default Copilot Max 20x',
+            'organization_type': 'Organization Type',
+            'pro': 'Pro',
+            'copilot__max_': 'Copilot Max',
+            '': '',
+            '_': '',
+        }
+        for identifier, expected in cases.items():
+            with self.subTest(identifier=identifier):
+                self.assertEqual(_readable_identifier(identifier), expected)
+
+    def test_plan_details_skip_missing_and_unusable_identifiers(self):
+        organization = {'organization_type': 'pro', 'rate_limit_tier': None}
+        result = _snapshot_to_dict(_snap(profile={'organization': organization}), installations=[])
+        self.assertEqual(result['profile']['plan_details'], 'Organization Type: Pro')
+
+        for rate_limit_tier in ('', 5, {'tier': 'x'}):
+            with self.subTest(rate_limit_tier=rate_limit_tier):
+                result = _snapshot_to_dict(_snap(profile={'organization': {'rate_limit_tier': rate_limit_tier}}), installations=[])
+                self.assertEqual(result['profile']['plan_details'], '')
+
     def test_empty_profile_hidden(self):
         """Empty profile dict from API is treated as absent (no broken UI)."""
         result = _snapshot_to_dict(_snap(profile={}), installations=[])
@@ -194,8 +308,31 @@ class TestSnapshotToDict(unittest.TestCase):
         result = _snapshot_to_dict(_snap(profile={'account': None, 'organization': None}), installations=[])
         self.assertEqual(result['profile']['email'], '')
         self.assertEqual(result['profile']['plan'], '')
+        self.assertEqual(result['profile']['plan_details'], '')
 
     # -- usage bars --
+
+    def test_active_schedule_drives_marker_and_warning(self):
+        """Popup pacing follows the same working-time reference as alerts and tray bars."""
+        schedule = {day: [(9.0, 17.0)] for day in ('mon', 'tue', 'wed', 'thu', 'fri')}
+        snap = _snap(usage={'seven_day': {'utilization': 45.0, 'resets_at': '2026-01-15T10:00:00+00:00'}})
+        with (
+            patch('usage_monitor_for_copilot.popup.field_period', return_value=7 * 24 * 3600),
+            patch('usage_monitor_for_copilot.formatting.ACTIVE_SCHEDULE', schedule),
+            patch('usage_monitor_for_copilot.formatting.ACTIVE_SCHEDULE_FIELDS', None),
+            patch('usage_monitor_for_copilot.formatting._local_date', side_effect=lambda when: when.date()),
+            patch(
+                'usage_monitor_for_copilot.formatting._local_boundary',
+                side_effect=lambda day, hour: datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(hours=hour),
+            ),
+            patch('usage_monitor_for_copilot.formatting.datetime', wraps=datetime) as clock,
+        ):
+            clock.now.return_value = datetime(2026, 1, 12, 9, tzinfo=timezone.utc)
+            data = _snapshot_to_dict(snap, installations=[])
+
+        self.assertAlmostEqual(data['usage'][0]['marker_rel'], .375)
+        self.assertTrue(data['usage'][0]['warn'])
+        self.assertEqual(data['usage'][0]['pct_text'], '45%')
 
     def test_no_usage_data(self):
         """Empty usage dict produces empty usage list."""
@@ -357,6 +494,20 @@ class TestSnapshotToDict(unittest.TestCase):
         result = _snapshot_to_dict(_snap(usage=usage), installations=[])
         keys = [bar['key'] for bar in result['usage']]
         self.assertEqual(keys, ['chat', 'premium_interactions'])
+
+    @patch('usage_monitor_for_copilot.popup.POPUP_FIELDS', ['*', '-chat'])
+    @patch('usage_monitor_for_copilot.popup.elapsed_pct', return_value=None)
+    @patch('usage_monitor_for_copilot.popup.time_until', return_value='')
+    @patch('usage_monitor_for_copilot.popup.divider_positions', return_value=[])
+    def test_excluded_quota_not_rendered(self, _mock_div, _mock_tu, _mock_ep):
+        """The wildcard keeps every other quota after one is hidden."""
+        usage = {
+            'chat': {'utilization': 40, 'resets_at': ''},
+            'completions': {'utilization': 30, 'resets_at': ''},
+            'premium_interactions': {'utilization': 20, 'resets_at': ''},
+        }
+        result = _snapshot_to_dict(_snap(usage=usage), installations=[])
+        self.assertEqual([bar['key'] for bar in result['usage']], ['completions', 'premium_interactions'])
 
     @patch('usage_monitor_for_copilot.popup.POPUP_FIELDS', ['typo_field', 'completions'])
     @patch('usage_monitor_for_copilot.popup.elapsed_pct', return_value=None)
@@ -560,7 +711,29 @@ class TestSnapshotToDict(unittest.TestCase):
             _snap(usage=usage, last_success_time=1000.0, refreshing=True, last_error='Server down'),
             installations=[], next_poll_time=1180.0,
         )
-        self.assertEqual(set(result['status'].keys()), {'last_success_time', 'next_poll_time', 'refreshing', 'error'})
+        self.assertEqual(set(result['status'].keys()), {
+            'last_success_time', 'next_poll_time', 'refreshing', 'error', 'manual_refresh_reason', 'manual_refresh_retry_at',
+        })
+
+    def test_refresh_wait_state_preserved_without_usage(self):
+        """Empty and failed caches still tell the popup when refresh is available."""
+        for reason, error in [('reset', None), ('cooldown', 'Connection failed'), ('backoff', 'Rate limited')]:
+            with self.subTest(reason=reason):
+                result = _snapshot_to_dict(_snap(
+                    last_error=error, manual_refresh_reason=reason, manual_refresh_retry_at=1234.0,
+                ), installations=[])
+                self.assertEqual(result['status']['manual_refresh_reason'], reason)
+                self.assertEqual(result['status']['manual_refresh_retry_at'], 1234.0)
+                self.assertFalse(result['status']['refreshing'])
+
+    def test_refresh_wait_state_preserved_with_usage(self):
+        """Cached values retain their refresh delay without becoming a loading state."""
+        result = _snapshot_to_dict(_snap(
+            usage={'five_hour': {'utilization': 42}}, manual_refresh_reason='reset', manual_refresh_retry_at=1234.0,
+        ), installations=[])
+        self.assertEqual(result['status']['manual_refresh_reason'], 'reset')
+        self.assertEqual(result['status']['manual_refresh_retry_at'], 1234.0)
+        self.assertFalse(result['status']['refreshing'])
 
     @patch('usage_monitor_for_copilot.popup.elapsed_pct', return_value=None)
     @patch('usage_monitor_for_copilot.popup.time_until', return_value='')
@@ -697,6 +870,7 @@ class TestReportHeight(unittest.TestCase):
 
         api = mock_webview.create_window.call_args.kwargs['js_api']
         popup = api._popup
+        popup._prepared = True
         self.addCleanup(popup._closed.set)
 
         # __init__ assigns self._host on the line right after the create_window
@@ -716,7 +890,7 @@ class TestReportHeight(unittest.TestCase):
         """A first content height equal to the initial window height must still reveal the window."""
         popup, api = self._build_popup()
 
-        api.report_height(UsagePopup._INITIAL_HEIGHT)
+        api.report_height(UsagePopup._INITIAL_HEIGHT, popup._opening_id)
 
         popup._host.apply_geometry.assert_called_once_with(UsagePopup._INITIAL_HEIGHT, keep_position=False)
         popup._host.reveal.assert_called_once()
@@ -725,7 +899,7 @@ class TestReportHeight(unittest.TestCase):
         """A first content height different from the window height reveals the window."""
         popup, api = self._build_popup()
 
-        api.report_height(523)
+        api.report_height(523, popup._opening_id)
 
         popup._host.apply_geometry.assert_called_once_with(523, keep_position=False)
         popup._host.reveal.assert_called_once()
@@ -734,8 +908,8 @@ class TestReportHeight(unittest.TestCase):
         """An unchanged height must not resize or reveal again."""
         popup, api = self._build_popup()
 
-        api.report_height(523)
-        api.report_height(523)
+        api.report_height(523, popup._opening_id)
+        api.report_height(523, popup._opening_id)
 
         popup._host.apply_geometry.assert_called_once()
         popup._host.reveal.assert_called_once()
@@ -744,8 +918,8 @@ class TestReportHeight(unittest.TestCase):
         """A later height change resizes but does not restart the reveal path."""
         popup, api = self._build_popup()
 
-        api.report_height(523)
-        api.report_height(610)
+        api.report_height(523, popup._opening_id)
+        api.report_height(610, popup._opening_id)
 
         self.assertEqual(popup._host.apply_geometry.call_count, 2)
         popup._host.reveal.assert_called_once()
@@ -754,29 +928,37 @@ class TestReportHeight(unittest.TestCase):
         """A zero height carries no layout information."""
         popup, api = self._build_popup()
 
-        api.report_height(0)
+        api.report_height(0, popup._opening_id)
 
         popup._host.apply_geometry.assert_not_called()
+        popup._host.reveal.assert_not_called()
+
+    def test_height_report_before_preparation_is_ignored(self):
+        popup, api = self._build_popup()
+        popup._prepared = False
+
+        api.report_height(400, popup._opening_id)
+
         popup._host.reveal.assert_not_called()
 
     def test_moved_pinned_popup_keeps_its_position(self):
         """A pinned popup the user dragged must not snap back to the tray."""
         popup, api = self._build_popup()
-        api.report_height(400)
+        api.report_height(400, popup._opening_id)
         popup._pinned = True
         popup._moved_while_pinned = True
 
-        api.report_height(500)
+        api.report_height(500, popup._opening_id)
 
         self.assertTrue(popup._host.apply_geometry.call_args.kwargs['keep_position'])
 
     def test_pinned_popup_that_was_not_moved_still_anchors(self):
         """Pinning alone does not detach the popup from the tray anchor."""
         popup, api = self._build_popup()
-        api.report_height(400)
+        api.report_height(400, popup._opening_id)
         popup._pinned = True
 
-        api.report_height(500)
+        api.report_height(500, popup._opening_id)
 
         self.assertFalse(popup._host.apply_geometry.call_args.kwargs['keep_position'])
 
@@ -804,10 +986,14 @@ class TestDismissWatchShutdown(unittest.TestCase):
 
         popup = object.__new__(UsagePopup)
         popup._running = True
+        popup._close_started = False
         popup._pinned = pinned
         popup._shown = True
         popup._closed = threading.Event()
+        popup._opening_finished = threading.Event()
+        popup._startup_lock = threading.Lock()
         popup._window = MagicMock()
+        popup._window_cache = None
         popup._host = host
 
         thread = threading.Thread(target=popup._dismiss_watch, daemon=True)
@@ -1018,7 +1204,507 @@ class TestUpdateLoopResilience(unittest.TestCase):
         self.assertEqual(popup._window.evaluate_js.call_count, 2)
         self.assertEqual(popup._last_version, 1)
 
+    def test_time_only_refresh_transitions_are_pushed_without_installation_scan(self):
+        """Clock-driven reset and backoff changes do not need a cache version bump."""
+        initial = _snap(version=7)
+        states = [
+            initial,
+            replace(initial, manual_refresh_reason='reset', manual_refresh_retry_at=2000.0),
+            replace(initial, manual_refresh_reason='backoff', manual_refresh_retry_at=2020.0),
+            replace(initial, manual_refresh_reason='cooldown', manual_refresh_retry_at=2030.0001),
+            replace(initial, manual_refresh_reason='cooldown', manual_refresh_retry_at=2030.0002),
+            initial,
+        ]
+        popup = object.__new__(UsagePopup)
+        popup._running = True
+        popup._last_version = initial.version
+        popup._window = MagicMock()
+        popup.app = MagicMock()
+        popup.app._next_poll_time = 2100.0
+        state_index = -1
+
+        def advance_clock(_seconds):
+            nonlocal state_index
+            state_index += 1
+            if state_index == len(states):
+                popup._running = False
+                return
+            popup.app.cache.snapshot = states[state_index]
+
+        with patch('usage_monitor_for_copilot.popup.time.sleep', side_effect=advance_clock), \
+             patch('usage_monitor_for_copilot.popup.find_installations', return_value=[]) as find, \
+             patch('usage_monitor_for_copilot.popup._snapshot_to_dict', return_value={}) as serialize:
+            popup._update_loop()
+
+        self.assertEqual(popup._window.evaluate_js.call_count, 5)
+        self.assertEqual([call.args[0] for call in serialize.call_args_list], [states[index] for index in (0, 1, 2, 3, 5)])
+        find.assert_called_once_with()
+
 
 # ---------------------------------------------------------------------------
-# _tray_position
+# Window reuse
 # ---------------------------------------------------------------------------
+
+class _FakeEvent:
+    """Stands in for a pywebview event: ``+=`` registers a handler, fire() delivers."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def fire(self):
+        for handler in list(self.handlers):
+            handler()
+
+
+def _fake_window():
+    window = MagicMock()
+    window.events.loaded = _FakeEvent()
+    window.events.closed = _FakeEvent()
+
+    return window
+
+
+class TestPopupWindowCache(unittest.TestCase):
+    """Tests for keeping one popup window alive between openings.
+
+    On GTK every destroyed window leaves its WebKit processes behind, so the
+    cache must create the window once and only hide and reload it afterwards.
+    """
+
+    def setUp(self):
+        self.windows = []
+        patcher = patch('usage_monitor_for_copilot.popup.OPEN_TIMEOUT', None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def create_window(*_args, **_kwargs):
+            window = _fake_window()
+            self.windows.append(window)
+
+            return window
+
+        for target in ('webview', 'PopupHost'):
+            patcher = patch(f'usage_monitor_for_copilot.popup.{target}')
+            mock = patcher.start()
+            self.addCleanup(patcher.stop)
+            setattr(self, target, mock)
+
+        self.webview.create_window.side_effect = create_window
+        self.host = self.PopupHost.return_value
+        self.cache = PopupWindowCache()
+
+    def test_first_attach_creates_the_window_and_hands_it_over(self):
+        popup = MagicMock()
+        self.cache.attach(popup)
+        self.webview.create_window.assert_called_once()
+        self.assertIs(popup._window, self.windows[0])
+        self.assertIs(popup._host, self.host)
+
+    def test_first_attach_does_not_reload(self):
+        """A new window loads its document on its own."""
+        self.cache.attach(MagicMock())
+        self.windows[0].load_url.assert_not_called()
+
+    def test_prewarmed_document_is_initialized_once_on_first_open(self):
+        self.cache.prewarm()
+        self.windows[0].events.loaded.fire()
+        popup = MagicMock()
+
+        self.cache.attach(popup)
+
+        self.webview.create_window.assert_called_once()
+        self.windows[0].load_url.assert_not_called()
+        popup._on_loaded.assert_called_once()
+
+    def test_first_click_during_prewarm_waits_for_the_initial_document(self):
+        self.cache.prewarm()
+        popup = MagicMock()
+        self.cache.attach(popup)
+        popup._on_loaded.assert_not_called()
+
+        self.windows[0].events.loaded.fire()
+
+        popup._on_loaded.assert_called_once()
+        self.windows[0].load_url.assert_not_called()
+
+    def test_failed_prewarm_retries_on_the_first_attach(self):
+        window = _fake_window()
+        self.webview.create_window.side_effect = (RuntimeError('window creation failed'), window)
+        with self.assertLogs('usage_monitor_for_copilot.popup', level='WARNING') as logs:
+            self.cache.prewarm()
+
+        self.assertIn('Usage popup prewarm failed (RuntimeError)', logs.output[0])
+        popup = MagicMock()
+        self.cache.attach(popup)
+        window.events.loaded.fire()
+
+        self.assertEqual(self.webview.create_window.call_count, 2)
+        self.assertIs(popup._window, window)
+        window.load_url.assert_not_called()
+        popup._on_loaded.assert_called_once()
+
+    def test_missing_loaded_event_discards_prewarmed_window_for_next_click(self):
+        self.cache.prewarm()
+        destroyed = threading.Event()
+        failed_window = self.windows[0]
+        failed_window.destroy.side_effect = destroyed.set
+        with patch('usage_monitor_for_copilot.popup.OPEN_TIMEOUT', 0), \
+             patch.object(UsagePopup, '_dismiss_watch', lambda self: None), \
+             self.assertLogs('usage_monitor_for_copilot.popup', level='WARNING') as logs:
+            UsagePopup(MagicMock(), self.cache)
+
+        self.assertTrue(destroyed.wait(1))
+        self.assertIn('did not become visible', logs.output[0])
+        self.host.stop_watch.assert_called_once()
+
+        next_popup = MagicMock()
+        self.cache.attach(next_popup)
+        failed_window.events.loaded.fire()
+        next_popup._on_loaded.assert_not_called()
+        self.assertIs(next_popup._window, self.windows[1])
+        self.windows[1].events.loaded.fire()
+        next_popup._on_loaded.assert_called_once()
+
+    def test_later_attach_reuses_the_window_and_reloads_it(self):
+        """A fresh document resets popup.js, whose init() cannot run twice."""
+        first, second = MagicMock(), MagicMock()
+        self.cache.attach(first)
+        self.cache.release(first)
+        self.cache.attach(second)
+
+        self.webview.create_window.assert_called_once()
+        self.assertIs(second._window, self.windows[0])
+        self.assertIs(second._host, self.host)
+        self.windows[0].load_url.assert_called_once()
+        self.assertTrue(self.windows[0].load_url.call_args.args[0].partition('?')[0].endswith('popup.html'))
+
+    def test_reopens_get_fresh_hosts_when_required(self):
+        first, second = MagicMock(), MagicMock()
+        first_host, second_host = MagicMock(), MagicMock()
+        self.PopupHost.side_effect = (first_host, second_host)
+        self.cache.attach(first)
+        self.cache.release(first)
+
+        with patch('usage_monitor_for_copilot.popup.FRESH_HOST_ON_OPEN', True):
+            self.cache.attach(second)
+
+        self.assertIs(first._host, first_host)
+        self.assertIs(second._host, second_host)
+        self.assertIs(second._window, first._window)
+
+    def test_navigation_failure_allows_the_next_click_to_create_a_window(self):
+        first = MagicMock()
+        self.cache.attach(first)
+        self.cache.release(first)
+        failed_window = self.windows[0]
+        failed_window.load_url.side_effect = RuntimeError('navigation failed')
+        destroyed = threading.Event()
+        failed_window.destroy.side_effect = destroyed.set
+
+        with patch('usage_monitor_for_copilot.popup.OPEN_TIMEOUT', 3), \
+             patch.object(UsagePopup, '_dismiss_watch', lambda self: None), \
+             self.assertLogs('usage_monitor_for_copilot.popup', level='WARNING') as logs:
+            UsagePopup(MagicMock(), self.cache)
+
+        self.assertTrue(destroyed.wait(1))
+        self.assertIn('navigation failed (RuntimeError)', logs.output[0])
+        self.assertIn('Restart the app', logs.output[0])
+        next_popup = MagicMock()
+        self.cache.attach(next_popup)
+        self.assertIs(next_popup._window, self.windows[1])
+
+    def test_old_document_height_cannot_resize_the_next_opening(self):
+        first, second = MagicMock(), MagicMock()
+        first._opening_id, second._opening_id = 1, 2
+        first._prepared = second._prepared = True
+        self.cache.attach(first)
+        api = self.webview.create_window.call_args.kwargs['js_api']
+        self.cache.release(first)
+        api.report_height(500, 1)
+        self.cache.attach(second)
+        api.report_height(500, 1)
+
+        first._apply_height.assert_not_called()
+        second._apply_height.assert_not_called()
+        api.report_height(520, 2)
+        second._apply_height.assert_called_once_with(520)
+
+    def test_js_api_follows_the_current_popup(self):
+        """The JS bridge was bound when the window was created and must now serve the new popup."""
+        first, second = MagicMock(), MagicMock()
+        self.cache.attach(first)
+        api = self.webview.create_window.call_args.kwargs['js_api']
+        self.assertIs(api._popup, first)
+
+        self.cache.release(first)
+        self.cache.attach(second)
+        self.assertIs(api._popup, second)
+
+    def test_release_hides_the_window_instead_of_destroying_it(self):
+        popup = MagicMock()
+        self.cache.attach(popup)
+        self.cache.release(popup)
+        self.host.hide.assert_called_once()
+        self.windows[0].destroy.assert_not_called()
+
+    def test_release_by_a_superseded_popup_leaves_the_window_alone(self):
+        """A late close of the old popup must not hide the window a newer one is using."""
+        old, new = MagicMock(), MagicMock()
+        self.cache.attach(old)
+        self.cache.attach(new)
+        self.cache.release(old)
+        self.host.hide.assert_not_called()
+
+    def test_loaded_event_reaches_only_the_current_popup(self):
+        popup = MagicMock()
+        self.cache.attach(popup)
+        self.windows[0].events.loaded.fire()
+        popup._on_loaded.assert_called_once()
+
+        self.cache.release(popup)
+        self.windows[0].events.loaded.fire()
+        popup._on_loaded.assert_called_once()
+
+    def test_closed_window_is_replaced_on_the_next_opening(self):
+        """When the window is gone for good, the next opening builds a new one."""
+        first, second = MagicMock(), MagicMock()
+        self.cache.attach(first)
+        self.windows[0].events.closed.fire()
+        first._on_window_closed.assert_called_once()
+
+        self.cache.attach(second)
+        self.assertEqual(self.webview.create_window.call_count, 2)
+        self.assertIs(second._window, self.windows[1])
+
+    def test_window_that_cannot_be_reloaded_is_replaced(self):
+        first, second = MagicMock(), MagicMock()
+        self.cache.attach(first)
+        self.cache.release(first)
+        self.windows[0].load_url.side_effect = RuntimeError('shown event never arrived')
+
+        self.cache.attach(second)
+
+        self.windows[0].destroy.assert_called_once()
+        self.assertEqual(self.webview.create_window.call_count, 2)
+        self.assertIs(second._window, self.windows[1])
+
+    def test_closed_event_of_a_discarded_window_is_ignored(self):
+        """Only the window currently in use may take the popup down with it."""
+        first, second = MagicMock(), MagicMock()
+        self.cache.attach(first)
+        self.cache.release(first)
+        self.windows[0].load_url.side_effect = RuntimeError('reload failed')
+        self.cache.attach(second)
+
+        self.windows[0].events.closed.fire()
+
+        second._on_window_closed.assert_not_called()
+        self.assertIs(second._window, self.windows[1])
+
+    def test_loaded_event_of_a_discarded_window_is_ignored(self):
+        """A late load of the replaced window must not initialise the popup a second time."""
+        first, second = MagicMock(), MagicMock()
+        self.cache.attach(first)
+        self.cache.release(first)
+        self.windows[0].load_url.side_effect = RuntimeError('reload failed')
+        self.cache.attach(second)
+
+        self.windows[0].events.loaded.fire()
+        second._on_loaded.assert_not_called()
+
+        self.windows[1].events.loaded.fire()
+        second._on_loaded.assert_called_once()
+
+
+class TestPopupWithWindowCache(unittest.TestCase):
+    """Tests for how UsagePopup treats a kept window."""
+
+    def _popup(self, cache):
+        popup = object.__new__(UsagePopup)
+        popup._running = True
+        popup._close_started = False
+        popup._shown = True
+        popup._last_height = 0
+        popup._closed = threading.Event()
+        popup._opening_finished = threading.Event()
+        popup._startup_lock = threading.Lock()
+        popup._geometry_lock = threading.Lock()
+        popup._window = MagicMock()
+        popup._host = MagicMock()
+        popup._window_cache = cache
+
+        return popup
+
+    def test_close_releases_the_window_to_the_cache(self):
+        cache = MagicMock()
+        popup = self._popup(cache)
+        popup._close()
+        cache.release.assert_called_once_with(popup)
+        popup._window.destroy.assert_not_called()
+        self.assertTrue(popup._closed.is_set())
+
+    def test_close_without_a_cache_destroys_the_window(self):
+        popup = self._popup(None)
+        popup._close()
+        popup._window.destroy.assert_called_once()
+
+    def test_second_close_does_nothing(self):
+        """The dismiss watch closes again after waking; by then a newer popup may own the window."""
+        cache = MagicMock()
+        popup = self._popup(cache)
+        popup._close()
+        popup._close()
+        cache.release.assert_called_once()
+        popup._host.stop_watch.assert_called_once()
+
+    def test_height_report_after_close_is_ignored(self):
+        """A kept window keeps reporting; a closed popup must not move it."""
+        popup = self._popup(MagicMock())
+        popup._close()
+        popup._apply_height(500)
+        popup._host.apply_geometry.assert_not_called()
+        popup._host.reveal.assert_not_called()
+
+    def test_already_revealed_pinned_popup_skips_the_startup_timeout(self):
+        cache = MagicMock()
+        visible = threading.Event()
+        popups = []
+
+        def attach(popup):
+            popups.append(popup)
+            popup._host = MagicMock()
+            popup._set_pinned(True)
+            popup._apply_height(450)
+            visible.set()
+
+        cache.attach.side_effect = attach
+        with patch('usage_monitor_for_copilot.popup.OPEN_TIMEOUT', 0), \
+             patch.object(UsagePopup, '_dismiss_watch'), \
+             patch.object(UsagePopup, '_update_loop'), \
+             patch.object(UsagePopup, '_expire_open', autospec=True, side_effect=UsagePopup._expire_open) as expire:
+            worker = threading.Thread(target=UsagePopup, args=(MagicMock(), cache), daemon=True)
+            worker.start()
+            self.assertTrue(visible.wait(1))
+            popup = popups[0]
+            try:
+                self.assertTrue(worker.is_alive())
+                popup._host.reveal.assert_called_once()
+                popup._host.hide.assert_not_called()
+                popup._host.stop_watch.assert_not_called()
+                cache.discard.assert_not_called()
+            finally:
+                popup._close()
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+            expire.assert_not_called()
+
+    def test_timeout_wins_while_height_is_being_applied(self):
+        cache = MagicMock()
+        popup = self._popup(cache)
+        popup._shown = False
+        popup._pinned = False
+        in_geometry, resume = threading.Event(), threading.Event()
+
+        def apply_geometry(_height, *, keep_position):
+            in_geometry.set()
+            resume.wait(2)
+
+        popup._host.apply_geometry.side_effect = apply_geometry
+        worker = threading.Thread(target=popup._apply_height, args=(450,), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(in_geometry.wait(1))
+            with self.assertLogs('usage_monitor_for_copilot.popup', level='WARNING'):
+                popup._expire_open('did not become visible')
+        finally:
+            resume.set()
+            worker.join(1)
+
+        self.assertFalse(worker.is_alive())
+        cache.discard.assert_called_once_with(popup)
+        popup._host.reveal.assert_not_called()
+        self.assertTrue(popup._closed.is_set())
+
+    def test_second_opening_reuses_the_window(self):
+        """The constructor blocks until the popup closes, so each opening runs on its own thread."""
+        windows = []
+
+        def create_window(*_args, **_kwargs):
+            windows.append(_fake_window())
+
+            return windows[-1]
+
+        cache = PopupWindowCache()
+        with patch('usage_monitor_for_copilot.popup.OPEN_TIMEOUT', None), \
+             patch.object(UsagePopup, '_dismiss_watch', lambda self: None), \
+             patch('usage_monitor_for_copilot.popup.PopupHost'), \
+             patch('usage_monitor_for_copilot.popup.webview') as mock_webview:
+            mock_webview.create_window.side_effect = create_window
+
+            def open_popup():
+                previous = cache._popup
+                thread = threading.Thread(target=lambda: UsagePopup(MagicMock(), cache), daemon=True)
+                thread.start()
+                deadline = time.time() + 2.0
+                while cache._popup in (None, previous) and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNot(cache._popup, previous)
+
+                return cache._popup, thread
+
+            first, first_thread = open_popup()
+            first._close()
+            first_thread.join(timeout=2)
+            self.assertFalse(first_thread.is_alive())
+
+            second, second_thread = open_popup()
+            self.addCleanup(second._closed.set)
+
+            self.assertEqual(mock_webview.create_window.call_count, 1)
+            windows[0].load_url.assert_called_once()
+            self.assertIsNot(first, second)
+            self.assertIs(second._window, windows[0])
+
+            second._close()
+            second_thread.join(timeout=2)
+
+
+class TestNewWindowCache(unittest.TestCase):
+    """Tests for choosing between a kept window and one window per opening."""
+
+    def test_platform_decides(self):
+        with patch('usage_monitor_for_copilot.popup.REUSE_WINDOW', True):
+            self.assertIsInstance(new_window_cache(), PopupWindowCache)
+        with patch('usage_monitor_for_copilot.popup.REUSE_WINDOW', False):
+            self.assertIsNone(new_window_cache())
+
+    def test_only_windows_prewarms_its_reused_window(self):
+        from usage_monitor_for_copilot.platforms.popup import PREWARM_WINDOW, REUSE_WINDOW
+
+        self.assertTrue(REUSE_WINDOW)
+        self.assertEqual(PREWARM_WINDOW, sys.platform == 'win32')
+
+
+# ---------------------------------------------------------------------------
+# _PopupApi.refresh
+# ---------------------------------------------------------------------------
+
+class TestPopupApiRefresh(unittest.TestCase):
+    """Tests for the refresh command exposed to JavaScript."""
+
+    def test_bridge_requests_refresh_without_returning_snapshot(self) -> None:
+        """The update loop is the only channel that serializes cache snapshots."""
+        from usage_monitor_for_copilot.popup import _PopupApi
+
+        popup = MagicMock()
+        with patch('usage_monitor_for_copilot.popup._snapshot_to_dict') as serialize, \
+             patch('usage_monitor_for_copilot.popup.find_installations') as find:
+            result = _PopupApi(popup).refresh()
+        popup.app.refresh_now.assert_called_once_with()
+        serialize.assert_not_called()
+        find.assert_not_called()
+        self.assertIsNone(result)

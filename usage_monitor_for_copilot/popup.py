@@ -13,9 +13,12 @@ anchoring, dismissal and the pinned drag - belongs to the platform host in
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,14 +26,23 @@ import webview  # type: ignore[import-untyped]  # no type stubs available
 
 from . import __version__
 from .copilot_cli import CHANGELOG_URL, find_installations
-from .formatting import divider_positions, elapsed_pct, expand_popup_fields, field_period, format_credits, popup_label, time_until
+from .forecast import usage_forecast
+from .formatting import (
+    divider_positions, elapsed_pct, expand_popup_fields, field_period, format_credits, popup_label, resolve_icon_fields, time_until,
+)
 from .i18n import T
-from .platforms.popup import WINDOW_KWARGS, PopupHost, popup_url
-from .settings import BAR_BG, BAR_DIVIDER, BAR_FG, BAR_FG_WARN, BAR_MARKER, BG, COMPACT_HIDE, FG, FG_DIM, FG_HEADING, FG_LINK, POPUP_FIELDS
+from .platforms.popup import FRESH_HOST_ON_OPEN, OPEN_TIMEOUT, REUSE_WINDOW, WINDOW_KWARGS, PopupHost, popup_url, reload_popup
+from .settings import (
+    BAR_BG, BAR_DIVIDER, BAR_FG, BAR_FG_WARN, BAR_MARKER, BG, COMPACT_HIDE, FG, FG_DIM, FG_HEADING, FG_LINK, FORECAST_CHART, ICON_FIELDS, POPUP_FIELDS,
+)
 
-_POPUP_DIR = Path(__file__).parent / 'popup'
+_POPUP_DOCUMENT = Path(__file__).parent / 'popup' / 'popup.html'
+_PLAN_DETAIL_KEYS = ('organization_type', 'rate_limit_tier')
+_OPENING_IDS = count()
 
-__all__ = ['UsagePopup']
+log = logging.getLogger(__name__)
+
+__all__ = ['PopupWindowCache', 'UsagePopup', 'new_window_cache']
 
 if TYPE_CHECKING:
     from .app import UsageMonitorForCopilot
@@ -54,6 +66,46 @@ def _usage_entries(usage: dict[str, Any]) -> list[tuple[str, dict[str, Any] | No
         resets_at = entry.get('resets_at', '') if isinstance(entry, dict) else ''
         entries.append((popup_label(key), entry, field_period(key, resets_at), key))
     return entries
+
+
+def _plan_name(organization: dict[str, Any]) -> str:
+    """Return the plan name shown in the popup, or '' when the profile names none.
+
+    The Copilot CLI reports no display name, so the plan type in
+    ``organization_type`` is what is shown; ``plan_display_name`` takes
+    precedence if a profile ever carries one.
+    """
+    display_name = organization.get('plan_display_name')
+    if isinstance(display_name, str) and display_name.strip():
+        return display_name.strip()
+
+    organization_type = organization.get('organization_type')
+    if not isinstance(organization_type, str):
+        return ''
+
+    return _readable_identifier(organization_type)
+
+
+def _plan_details(organization: dict[str, Any]) -> str:
+    """Return the plan identifiers as readable tooltip lines, or '' when there are none."""
+    lines = []
+    for key in _PLAN_DETAIL_KEYS:
+        value = organization.get(key)
+        if isinstance(value, str) and value:
+            lines.append(f'{_readable_identifier(key)}: {_readable_identifier(value)}')
+
+    return '\n'.join(lines)
+
+
+def _readable_identifier(identifier: str) -> str:
+    """Turn a snake_case identifier into capitalized words, e.g. ``default_copilot_max_20x`` -> ``Default Copilot Max 20x``.
+
+    Only the first letter of each word is raised, so a suffix like ``20x``
+    keeps its case (``str.title()`` would turn it into ``20X``).
+    """
+    words = [word for word in identifier.split('_') if word]
+
+    return ' '.join(word[:1].upper() + word[1:] for word in words)
 
 
 def _prepaid_balance_text(prepaid: dict[str, Any] | None) -> str:
@@ -92,18 +144,23 @@ def _snapshot_to_dict(
         org = snap.profile.get('organization') or {}
         profile = {
             'email': account.get('email', ''),
-            'plan': org.get('organization_type', '').replace('_', ' ').title(),
+            'plan': _plan_name(org),
+            'plan_details': _plan_details(org),
         }
 
     # Usage bars
     usage = []
     if snap.usage:
+        # The quota the tray icon shows as its number can be drawn as a chart;
+        # an entry without a forecast (no period, no reset window) keeps its bar.
+        chart_field = resolve_icon_fields(ICON_FIELDS, POPUP_FIELDS, snap.usage)[0][0] if FORECAST_CHART else None
+        now = datetime.now(timezone.utc)
         for label, entry, period, field in _usage_entries(snap.usage):
             if not entry or entry.get('utilization') is None:
                 continue
             pct = entry.get('utilization', 0) or 0
             resets_at = entry.get('resets_at', '')
-            time_pct = elapsed_pct(resets_at, period) if period else None
+            time_pct = elapsed_pct(resets_at, period, field=field) if period else None
             warn = pct >= 100 or (time_pct is not None and pct > time_pct)
             marker_rel = max(0.0, min(1.0, time_pct / 100)) if time_pct is not None else None
 
@@ -114,8 +171,9 @@ def _snapshot_to_dict(
                 'fill_pct': max(0.0, min(1.0, pct / 100)),
                 'warn': warn,
                 'reset_text': time_until(resets_at) if resets_at else '',
-                'dividers': divider_positions(resets_at, period) if period else [],
+                'dividers': divider_positions(resets_at, period, field=field) if period else [],
                 'marker_rel': marker_rel,
+                'chart': usage_forecast(field, snap.usage, snap.history, now, snap.activity) if field == chart_field else None,
             })
 
     # Extra usage
@@ -171,6 +229,9 @@ def _snapshot_to_dict(
             'refreshing': snap.refreshing,
             'error': snap.last_error[:120] if snap.last_error else None,
         }
+    status['refreshing'] = snap.refreshing
+    status['manual_refresh_reason'] = snap.manual_refresh_reason
+    status['manual_refresh_retry_at'] = snap.manual_refresh_retry_at
 
     return {
         'profile': profile,
@@ -190,11 +251,14 @@ def _init_config(snap: CacheSnapshot, next_poll_time: float | None = None) -> di
         },
         't': {
             'title': T['popup_title'], 'account': T['account'], 'email': T['email'], 'plan': T['plan'],
-            'usage': T['usage'], 'extra_usage': T['extra_usage'],
+            'usage': T['usage'], 'extra_usage': T['extra_usage'], 'forecast_now': T['forecast_now'],
             'copilot_code': T['copilot_code'], 'changelog': T['changelog'],
+            'refresh': T['refresh'],
             'pin_popup': T['pin_popup'], 'unpin_popup': T['unpin_popup'],
             'status_updated_s': T['status_updated_s'], 'status_updated': T['status_updated'],
             'status_next_update': T['status_next_update'], 'status_refreshing': T['status_refreshing'],
+            'refresh_deferred_reset': T['refresh_deferred_reset'],
+            'refresh_cooldown': T['refresh_cooldown'], 'refresh_backoff': T['refresh_backoff'],
             'duration_hm': T['duration_hm'], 'duration_m': T['duration_m'], 'duration_s': T['duration_s'],
         },
         'app_version': __version__,
@@ -210,33 +274,205 @@ def _init_config(snap: CacheSnapshot, next_poll_time: float | None = None) -> di
 class _PopupApi:
     """Methods exposed to JavaScript via pywebview's JS bridge."""
 
-    def __init__(self, popup: UsagePopup) -> None:
+    def __init__(self, popup: UsagePopup | None) -> None:
         self._popup = popup
 
     def close(self) -> None:
-        self._popup._close()
+        if (popup := self._popup) is not None:
+            popup._close()
 
     def open_url(self) -> None:
         webbrowser.open(CHANGELOG_URL)
 
+    def refresh(self) -> None:
+        """Request a refresh; the update loop supplies the resulting snapshot."""
+        if (popup := self._popup) is not None:
+            popup.app.refresh_now()
+
     def set_pinned(self, pinned: bool) -> bool:
-        return self._popup._set_pinned(pinned)
+        popup = self._popup
+        return popup is not None and popup._set_pinned(pinned)
 
     def begin_drag(self) -> bool:
-        return self._popup._begin_drag()
+        popup = self._popup
+        return popup is not None and popup._begin_drag()
 
     def drag(self) -> bool:
-        return self._popup._drag()
+        popup = self._popup
+        return popup is not None and popup._drag()
 
     def end_drag(self) -> None:
-        self._popup._end_drag()
+        if (popup := self._popup) is not None:
+            popup._end_drag()
 
-    def report_height(self, height: int) -> None:
+    def report_height(self, height: int, opening_id: int) -> None:
         """Called by JS ResizeObserver when content height changes."""
-        if not height:
+        popup = self._popup
+        if height and popup is not None and popup._prepared and opening_id == popup._opening_id:
+            popup._apply_height(height)
+
+
+def _create_window(api: _PopupApi) -> Any:
+    """Create the hidden, frameless popup window.  Its document loads on its own."""
+    return webview.create_window(
+        '', url=popup_url(_POPUP_DOCUMENT),
+        width=UsagePopup.WIDTH, height=UsagePopup._INITIAL_HEIGHT,
+        frameless=True, easy_drag=False,
+        on_top=True, hidden=True,
+        background_color=BG,
+        js_api=api,
+        **WINDOW_KWARGS,
+    )
+
+
+class PopupWindowCache:
+    """Keeps one popup window alive between openings.
+
+    Every pywebview window brings up its own WebKit web and network process on
+    GTK, and ``destroy()`` does not stop them, so each destroyed window would
+    hold roughly 200 MB until the app quits.  Windows creates its controller
+    at startup because creating another after a WebView2 runtime update may
+    fail with RPC_E_DISCONNECTED.  Both platforms hide the window on close
+    and reload it on reopen.
+
+    The reload hands popup.js a fresh document.  That is deliberate: ``init()``
+    registers its listeners without removing any, so calling it a second time
+    on the same document would double every click and drag handler.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._window: Any = None
+        self._host: Any = None
+        self._api: _PopupApi | None = None
+        self._popup: UsagePopup | None = None
+        self._prewarmed = False
+        self._loaded = False
+
+    def prewarm(self) -> None:
+        """Register a hidden popup at startup if one can be created."""
+        with self._lock:
+            try:
+                self._create(None)
+            except Exception as exc:
+                log.warning('Usage popup prewarm failed (%s). The first tray click will retry.', type(exc).__name__)
+                return
+            self._prewarmed = True
+
+    def attach(self, popup: UsagePopup) -> None:
+        """Give *popup* the shared window, creating it on first use.
+
+        ``popup._window`` and ``popup._host`` are set before the window can
+        deliver any event to the popup.
+        """
+        with self._lock:
+            self._popup = popup
+            window = self._window
+            if window is None:
+                self._create(popup)
+                return
+
+            self._api._popup = popup  # type: ignore[union-attr]  # set together with the window
+            if FRESH_HOST_ON_OPEN:
+                # A prior Win32 dismiss pump may still be tearing down its hooks.
+                self._host = PopupHost(window, UsagePopup.WIDTH)
+            popup._window, popup._host = window, self._host
+            prewarmed, self._prewarmed = self._prewarmed, False
+            loaded = self._loaded
+
+        if prewarmed:
+            if loaded:
+                popup._on_loaded()
             return
 
-        self._popup._apply_height(height)
+        if OPEN_TIMEOUT is not None:
+            # The reveal deadline must still run if native navigation blocks.
+            threading.Thread(target=popup._reload, daemon=True).start()
+            return
+
+        try:
+            reload_popup(window, _POPUP_DOCUMENT)
+        except Exception:
+            # A window that cannot be reloaded is no use; start over with a new one.
+            self.discard(popup, defer_destroy=False)
+            with self._lock:
+                self._popup = popup
+                self._create(popup)
+
+    def release(self, popup: UsagePopup) -> None:
+        """Hide the window after *popup* closed, keeping it for the next opening."""
+        with self._lock:
+            if self._popup is not popup:
+                return
+
+            self._popup = None
+            self._api._popup = None  # type: ignore[union-attr]  # set together with the active popup
+            host = self._host
+
+        if host is not None:
+            host.hide()
+
+    def _create(self, popup: UsagePopup | None) -> None:
+        """Create the shared window for *popup*.  The caller holds the lock."""
+        api = _PopupApi(popup)
+        window = _create_window(api)
+        self._window, self._api = window, api
+        self._loaded = False
+        self._host = PopupHost(window, UsagePopup.WIDTH)
+        if popup is not None:
+            popup._window, popup._host = window, self._host
+        window.events.loaded += lambda: self._on_loaded(window)
+        window.events.closed += lambda: self._on_closed(window)
+
+    def discard(self, popup: UsagePopup, *, defer_destroy: bool = True) -> None:
+        """Detach the window owned by *popup* and attempt to destroy it."""
+        with self._lock:
+            if self._popup is not popup:
+                return
+            window = self._window
+            self._popup = None
+            self._api._popup = None  # type: ignore[union-attr]  # set together with the window
+            self._window = self._host = self._api = None
+            self._prewarmed = False
+
+        if defer_destroy:
+            threading.Thread(target=self._destroy, args=(window,), daemon=True).start()
+        else:
+            self._destroy(window)
+
+    @staticmethod
+    def _destroy(window: Any) -> None:
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
+    def _on_loaded(self, window: Any) -> None:
+        with self._lock:
+            if window is not self._window:
+                return
+            self._loaded = True
+            popup = self._popup
+        if popup is not None:
+            popup._on_loaded()
+
+    def _on_closed(self, window: Any) -> None:
+        """The window is gone for good (app shutdown); the next opening makes a new one."""
+        with self._lock:
+            if window is not self._window:
+                return
+
+            popup, self._popup = self._popup, None
+            self._window = self._host = self._api = None
+            self._prewarmed = False
+
+        if popup is not None:
+            popup._on_window_closed()
+
+
+def new_window_cache() -> PopupWindowCache | None:
+    """Return the window cache for this platform, or None where windows are not reused."""
+    return PopupWindowCache() if REUSE_WINDOW else None
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +486,7 @@ class UsagePopup:
     _CHECK_MS = 2000
     _INITIAL_HEIGHT = 400
 
-    def __init__(self, app: UsageMonitorForCopilot) -> None:
+    def __init__(self, app: UsageMonitorForCopilot, window_cache: PopupWindowCache | None = None) -> None:
         """Create and display a popup window with usage details.
 
         Blocks the calling thread until the window is closed.
@@ -260,13 +496,22 @@ class UsagePopup:
         ----------
         app : UsageMonitorForCopilot
             Parent application providing ``cache`` for data access.
+        window_cache : PopupWindowCache, optional
+            Keeps the window alive between openings.  Without it the window is
+            created here and destroyed again when the popup closes.
         """
         self.app = app
+        self._window_cache = window_cache
         self._running = True
+        self._close_started = False
         self._pinned = False
         self._moved_while_pinned = False
         self._shown = False
+        self._prepared = False
+        self._opening_id = next(_OPENING_IDS)
+        self._opening_finished = threading.Event()
         self._closed = threading.Event()
+        self._startup_lock = threading.Lock()
         # Serializes the resize/show geometry path across pywebview's
         # per-call bridge threads.
         self._geometry_lock = threading.Lock()
@@ -276,20 +521,40 @@ class UsagePopup:
         self._last_height = 0
         self._last_version = app.cache.snapshot.version
 
-        self._window = webview.create_window(
-            '', url=popup_url(_POPUP_DIR / 'popup.html'),
-            width=self.WIDTH, height=self._INITIAL_HEIGHT,
-            frameless=True, easy_drag=False,
-            on_top=True, hidden=True,
-            background_color=BG,
-            js_api=_PopupApi(self),
-            **WINDOW_KWARGS,
-        )
-        self._host = PopupHost(self._window, self.WIDTH)
-        self._window.events.loaded += self._on_loaded
-        self._window.events.closed += self._on_window_closed
+        if window_cache is None:
+            self._window = _create_window(_PopupApi(self))
+            self._host = PopupHost(self._window, self.WIDTH)
+            self._window.events.loaded += self._on_loaded
+            self._window.events.closed += self._on_window_closed
+        else:
+            window_cache.attach(self)
         threading.Thread(target=self._dismiss_watch, daemon=True).start()
+        if OPEN_TIMEOUT is not None and window_cache is not None and not self._opening_finished.wait(OPEN_TIMEOUT):
+            self._expire_open(f'did not become visible within {OPEN_TIMEOUT:g} seconds')
         self._closed.wait()
+
+    def _reload(self) -> None:
+        try:
+            reload_popup(self._window, _POPUP_DOCUMENT)
+        except Exception as exc:
+            self._expire_open(f'navigation failed ({type(exc).__name__})')
+
+    def _expire_open(self, reason: str) -> None:
+        """Release a cached popup that never reached its visible state."""
+        cache = self._window_cache
+        if cache is None:
+            return
+
+        with self._startup_lock:
+            if self._shown or not self._running:
+                return
+            self._close_started = True
+            self._running = False
+
+        log.warning('Usage popup %s. Restart the app if the next tray click also fails.', reason)
+        self._host.stop_watch()
+        cache.discard(self)
+        self._finish_close()
 
     def _on_loaded(self) -> None:
         """Hand initialisation to a worker thread.
@@ -302,10 +567,16 @@ class UsagePopup:
 
     def _initialise(self) -> None:
         """Inject the config, then size and show the window."""
+        if not self._running:
+            return
         config = _init_config(self.app.cache.snapshot, next_poll_time=self.app._next_poll_time)
+        config['opening_id'] = self._opening_id
         self._window.evaluate_js(f'init({json.dumps(config)})')
+        if not self._running:
+            return
 
         self._host.prepare()
+        self._prepared = True
 
         # The height is read here rather than waited for: popup.js reports it
         # through a ResizeObserver guarded by the pywebview bridge, and that
@@ -324,17 +595,20 @@ class UsagePopup:
         whole check-resize-reveal sequence.
         """
         with self._geometry_lock:
-            if height == self._last_height:
+            # A kept window can still report a height after this popup closed.
+            if not self._running or height == self._last_height:
                 return
 
             self._last_height = height
             self._host.apply_geometry(height, keep_position=self._pinned and self._moved_while_pinned)
 
-            if self._shown:
-                return
+            with self._startup_lock:
+                if self._shown or not self._running:
+                    return
+                self._shown = True
 
-            self._shown = True
             self._host.reveal()
+            self._opening_finished.set()
             threading.Thread(target=self._update_loop, daemon=True).start()
 
     def _dismiss_watch(self) -> None:
@@ -347,18 +621,35 @@ class UsagePopup:
         return self._shown and not self._pinned
 
     def _on_window_closed(self) -> None:
-        self._running = False
+        with self._startup_lock:
+            self._close_started = True
+            self._running = False
         self._host.stop_watch()
-        self._closed.set()
+        self._finish_close()
 
     def _close(self) -> None:
-        self._running = False
+        # The dismiss watch calls this again once the first call has woken it.
+        # With a kept window that second call must not hide the window a
+        # newer popup has taken over by then.
+        with self._startup_lock:
+            if self._close_started:
+                return
+            self._close_started = True
+            self._running = False
+
         self._host.stop_watch()
-        try:
-            self._window.destroy()
-        except Exception:
-            pass
+        if self._window_cache is not None:
+            self._window_cache.release(self)
+        else:
+            try:
+                self._window.destroy()
+            except Exception:
+                pass
+        self._finish_close()
+
+    def _finish_close(self) -> None:
         self._closed.set()
+        self._opening_finished.set()
 
     def _set_pinned(self, pinned: bool) -> bool:
         """Apply the pin state and report what was applied.
@@ -396,6 +687,7 @@ class UsagePopup:
         """Poll for data changes and push updates to the popup."""
         cached_installations = [{'name': i.name, 'version': i.version} for i in find_installations()]
         last_next_poll_time = self.app._next_poll_time
+        last_refresh_state: tuple[str | None, float | None] | None = None
         while self._running:
             time.sleep(self._CHECK_MS / 1000)
             if not self._running:
@@ -403,7 +695,13 @@ class UsagePopup:
             try:
                 snap = self.app.cache.snapshot
                 next_poll_time = self.app._next_poll_time
-                if snap.version == self._last_version and next_poll_time == last_next_poll_time:
+                retry_at = snap.manual_refresh_retry_at
+                refresh_state = (snap.manual_refresh_reason, round(retry_at, 0) if retry_at is not None else None)
+                if (
+                    snap.version == self._last_version
+                    and next_poll_time == last_next_poll_time
+                    and refresh_state == last_refresh_state
+                ):
                     continue
                 if snap.version != self._last_version:
                     cached_installations = [{'name': i.name, 'version': i.version} for i in find_installations()]
@@ -414,6 +712,7 @@ class UsagePopup:
                 # by the dedup check until the next data change.
                 self._last_version = snap.version
                 last_next_poll_time = next_poll_time
+                last_refresh_state = refresh_state
             except Exception:
                 # A transient failure (snapshot conversion, filesystem scan,
                 # one-off evaluate_js hiccup) must not end the update stream -

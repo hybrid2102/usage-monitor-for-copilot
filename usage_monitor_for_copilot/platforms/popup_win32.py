@@ -15,15 +15,30 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import threading
+from pathlib import Path
+from time import monotonic_ns
 from typing import Any, Callable
 
-__all__ = ['WINDOW_KWARGS', 'PopupHost', 'popup_url']
+__all__ = ['FRESH_HOST_ON_OPEN', 'OPEN_TIMEOUT', 'PREWARM_WINDOW', 'REUSE_WINDOW', 'WINDOW_KWARGS', 'PopupHost', 'popup_url', 'reload_popup']
 
 # Extra ``webview.create_window`` options for this platform.  A non-resizable
 # window is what keeps the frameless popup from being dragged by its edges.
 WINDOW_KWARGS = {'resizable': False, 'shadow': False}
 
+# Keep a controller alive from startup. Creating new ones can fail with
+# RPC_E_DISCONNECTED after a WebView2 runtime update.
+REUSE_WINDOW = True
+PREWARM_WINDOW = True
+# Each opening owns its dismiss hooks and their message pump.
+FRESH_HOST_ON_OPEN = True
+# Seconds an opening may take to become visible before its window is discarded.
+OPEN_TIMEOUT = 15.0
+
 _BASELINE_DPI = 96
+# A measured text scaling factor within this distance of 1.0 counts as none.
+# It only absorbs floating-point noise: the Text size slider moves in 1% steps
+# and WebView2 applies every one of them, so a wider tolerance cuts off content.
+_TEXT_SCALE_THRESHOLD = 0.005
 _GWL_EXSTYLE = -20
 _WS_EX_APPWINDOW = 0x00040000
 _WS_EX_TOOLWINDOW = 0x00000080
@@ -40,13 +55,33 @@ _MARGIN = 12
 # inside the content area.
 _FOREGROUND_SETTLE = 0.2
 
+# LRESULT is LONG_PTR: 64-bit on Win64.  A narrower return type leaves the
+# upper half of RAX undefined, and Windows reads any nonzero value from a
+# low-level hook as "consume this input".
+_LRESULT = ctypes.wintypes.LPARAM
+_HOOKPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
 
-def popup_url(path: Any) -> str:
-    """Return the URL to load the popup document from.
+# Hook handles are pointer-sized; the default c_int return would truncate them on 64-bit.
+ctypes.windll.user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, ctypes.wintypes.HINSTANCE, ctypes.wintypes.DWORD]
+ctypes.windll.user32.SetWindowsHookExW.restype = ctypes.wintypes.HHOOK
+ctypes.windll.user32.UnhookWindowsHookEx.argtypes = [ctypes.wintypes.HHOOK]
+ctypes.windll.user32.UnhookWindowsHookEx.restype = ctypes.wintypes.BOOL
+ctypes.windll.user32.CallNextHookEx.argtypes = [ctypes.wintypes.HHOOK, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM]
+ctypes.windll.user32.CallNextHookEx.restype = _LRESULT
+ctypes.windll.user32.SetWinEventHook.restype = ctypes.wintypes.HANDLE
+ctypes.windll.user32.UnhookWinEvent.argtypes = [ctypes.wintypes.HANDLE]
+ctypes.windll.user32.UnhookWinEvent.restype = ctypes.wintypes.BOOL
 
-    WebView2 accepts a plain filesystem path.
-    """
+
+def popup_url(path: Path) -> str:
+    """Return the bundled popup path for pywebview's local server."""
     return str(path)
+
+
+def reload_popup(window: Any, path: Path) -> None:
+    """Navigate the existing controller to a new copy of the bundled document."""
+    # Reassigning the same URL through pywebview 6.2.1 can skip its loaded event.
+    window.load_url(f'{popup_url(path)}?open={monotonic_ns()}')
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -64,6 +99,7 @@ class PopupHost:
     def __init__(self, window: Any, width: int) -> None:
         self._window = window
         self._width = width
+        self._text_scale = 1.0
         self._hwnd = 0
         self._pump_tid = 0
         self._drag_offset = (0, 0)
@@ -90,11 +126,16 @@ class PopupHost:
         )
         ctypes.windll.user32.SetLayeredWindowAttributes(self._hwnd, 0, 0, _LWA_ALPHA)
         self._window.show()
+        self._text_scale = self._measure_text_scale()
 
     def reveal(self) -> None:
         """Make the prepared window visible by dropping the layered style."""
         ex_style = ctypes.windll.user32.GetWindowLongW(self._hwnd, _GWL_EXSTYLE)
         ctypes.windll.user32.SetWindowLongW(self._hwnd, _GWL_EXSTYLE, ex_style & ~_WS_EX_LAYERED)
+
+    def hide(self) -> None:
+        """Hide the popup while keeping its WebView2 controller alive."""
+        self._window.hide()
 
     def apply_geometry(self, height: int, *, keep_position: bool) -> None:
         """Resize to *height* and, unless *keep_position*, move to the tray anchor.
@@ -104,12 +145,17 @@ class PopupHost:
         are still computed for the anchor, which needs them to calculate the
         correct logical position against the physical work-area coordinates
         returned by Win32.
+
+        *height* is in CSS pixels.  The window is sized to the content times
+        the text scaling factor (see :meth:`_measure_text_scale`), so scaled
+        content is not cut off.
         """
         scale = self._scale()
-        physical_width = int(self._width * scale)
-        physical_height = int(height * scale)
+        logical_width, logical_height = self._logical_size(height)
+        physical_width = int(logical_width * scale)
+        physical_height = int(logical_height * scale)
 
-        self._window.resize(self._width, height)
+        self._window.resize(logical_width, logical_height)
         if keep_position:
             return
 
@@ -139,15 +185,13 @@ class PopupHost:
                 ctypes.windll.user32.PostThreadMessageW(this_thread, _WM_QUIT, 0, 0)
 
         call_next = ctypes.windll.user32.CallNextHookEx
-        call_next.argtypes = [ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM]
-        call_next.restype = ctypes.c_long
 
         class MSLLHOOKSTRUCT(ctypes.Structure):
             _fields_ = [('pt', ctypes.wintypes.POINT), ('mouseData', ctypes.wintypes.DWORD),
                         ('flags', ctypes.wintypes.DWORD), ('time', ctypes.wintypes.DWORD),
                         ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong))]
 
-        @ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
+        @_HOOKPROC
         def mouse_proc(code, wparam, lparam):
             if code >= 0 and wparam == 0x0201 and self._hwnd:  # WM_LBUTTONDOWN
                 rect = ctypes.wintypes.RECT()
@@ -162,7 +206,7 @@ class PopupHost:
                         ('flags', ctypes.wintypes.DWORD), ('time', ctypes.wintypes.DWORD),
                         ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong))]
 
-        @ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
+        @_HOOKPROC
         def kb_proc(code, wparam, lparam):
             if code >= 0 and wparam == 0x0100:  # WM_KEYDOWN
                 info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
@@ -277,7 +321,41 @@ class PopupHost:
             return
 
         if self._dpi() != self._drag_start_dpi:
-            self._window.resize(self._width, height)
+            self._window.resize(*self._logical_size(height))
+
+    def _logical_size(self, height: int) -> tuple[int, int]:
+        """Return the window size in logical pixels for a content *height* in CSS pixels."""
+        return round(self._width * self._text_scale), round(height * self._text_scale)
+
+    def _measure_text_scale(self) -> float:
+        """Measure the scale WebView2 applies to the page on top of the DPI scale.
+
+        WebView2 renders at its rasterization scale, the monitor's DPI scale
+        combined with the Windows text scaling factor (Settings >
+        Accessibility > Text size), and ``window.devicePixelRatio`` reports
+        it.  pywebview's ``resize()`` and ``move()`` apply only the DPI scale,
+        so the window needs the text scaling times the CSS size.  Dividing by
+        the window's own DPI scale isolates that factor and stays correct on
+        any monitor.  Returns 1.0 when the ratio or the DPI cannot be read, or
+        when the factor lies within ``_TEXT_SCALE_THRESHOLD`` of 1.0.
+        """
+        try:
+            device_ratio = self._window.evaluate_js('window.devicePixelRatio')
+        except Exception:
+            return 1.0
+
+        if isinstance(device_ratio, bool) or not isinstance(device_ratio, (int, float)) or device_ratio <= 0:
+            return 1.0
+
+        dpi_scale = self._scale()
+        if dpi_scale <= 0:
+            return 1.0
+
+        text_scale = device_ratio / dpi_scale
+        if abs(text_scale - 1) <= _TEXT_SCALE_THRESHOLD:
+            return 1.0
+
+        return text_scale
 
     def _owns_window(self, hwnd: int) -> bool:
         """Return True if *hwnd* is the popup itself or one of its children."""
