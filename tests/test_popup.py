@@ -864,9 +864,9 @@ class TestReportHeight(unittest.TestCase):
         thread.start()
 
         deadline = time.time() + 2.0
-        while not mock_webview.create_window.called and time.time() < deadline:
+        while mock_webview.create_window.call_args is None and time.time() < deadline:
             time.sleep(0.01)
-        self.assertTrue(mock_webview.create_window.called)
+        self.assertIsNotNone(mock_webview.create_window.call_args)
 
         api = mock_webview.create_window.call_args.kwargs['js_api']
         popup = api._popup
