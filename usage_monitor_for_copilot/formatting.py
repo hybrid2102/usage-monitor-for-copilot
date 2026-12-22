@@ -215,7 +215,8 @@ def resolve_icon_fields(icon_fields: list[str], popup_fields: list[str], usage_d
         ``(field, mode)`` per icon slot, top first.  Fallback fields use
         the ``'utilization'`` mode.
     """
-    configured = [tuple(entry.split(':', 1)) if ':' in entry else (entry, 'utilization') for entry in icon_fields]
+    parts = [entry.partition(':') for entry in icon_fields]
+    configured = [(field, mode if separator else 'utilization') for field, separator, mode in parts]
     resolved = [slot for slot in configured if is_active_quota(slot[0], usage_data.get(slot[0]))]
     unavailable = [slot for slot in configured if slot not in resolved]
 

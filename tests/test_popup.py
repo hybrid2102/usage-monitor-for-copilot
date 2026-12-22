@@ -870,8 +870,11 @@ class TestReportHeight(unittest.TestCase):
 
         api = mock_webview.create_window.call_args.kwargs['js_api']
         popup = api._popup
-        popup._prepared = True
         self.addCleanup(popup._closed.set)
+        # __init__ assigns the host only after create_window() has returned.
+        while not hasattr(popup, '_host') and time.time() < deadline:
+            time.sleep(0.01)
+        popup._prepared = True
 
         # __init__ assigns self._host on the line right after the create_window
         # call this loop above waits on - a real gap between the two, not an
