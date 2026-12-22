@@ -63,6 +63,30 @@ def _read_all(connection: object) -> bytes:
         received += chunk
 
 
+def _canonical_sddl(sddl: str) -> str:
+    """Return *sddl* the way Windows writes it, which abbreviates well-known accounts (``LA`` for the built-in administrator)."""
+    advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    to_descriptor = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    to_descriptor.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    to_string = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    to_string.argtypes = [ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+
+    descriptor, text = ctypes.c_void_p(), ctypes.c_void_p()
+    if not to_descriptor(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not to_string(descriptor, 1, _DACL_SECURITY_INFORMATION, ctypes.byref(text), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return ctypes.wstring_at(text)
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 def _pipe_dacl(name: str) -> str:
     """Return the DACL of the pipe *name* as SDDL, read from the pipe itself."""
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -140,18 +164,37 @@ class TestPipeChannel(unittest.TestCase):
         name = _unique_name()
         listener = LocalChannelListener(name)
         received: list[bytes] = []
+        accepted = threading.Event()
 
         def serve() -> None:
             connection = listener.accept()
+            accepted.set()
             received.append(connection.recv(100))
             connection.close()
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
 
-        open_local_channel(name).close()
+        client = open_local_channel(name)
+        self.assertTrue(accepted.wait(timeout=5))
+        client.close()
         thread.join(timeout=5)
 
         self.assertEqual(received, [b''])
+
+    def test_client_gone_before_accept_does_not_block_the_next_one(self):
+        """A client that closed before the server got to it fails that accept() only."""
+        name = _unique_name()
+        listener = LocalChannelListener(name)
+        open_local_channel(name).close()
+
+        with self.assertRaises(OSError):
+            listener.accept()
+
+        _echo_server(listener)
+        client = open_local_channel(name)
+        self.addCleanup(client.close)
+        client.sendall(b'hello\n')
+        self.assertEqual(_read_all(client), b'echo:hello\n')
 
 
 class TestPipeAccess(unittest.TestCase):
@@ -162,7 +205,7 @@ class TestPipeAccess(unittest.TestCase):
         name = _unique_name()
         LocalChannelListener(name)
 
-        self.assertEqual(_pipe_dacl(name), f'D:P(A;;FA;;;{channel_win32._current_user_sid()})')
+        self.assertEqual(_pipe_dacl(name), _canonical_sddl(f'D:P(A;;FA;;;{channel_win32._current_user_sid()})'))
 
     def test_name_carries_the_user_sid(self):
         """Pipe names are machine-wide, so another user's instance must not collide with this one."""
