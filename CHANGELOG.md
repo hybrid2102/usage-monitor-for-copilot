@@ -4,6 +4,13 @@ All notable changes to Usage Monitor for Copilot are documented here. The projec
 
 ## [Unreleased]
 
+Brings over the changes of Usage Monitor for Claude 1.28.1 that apply to Copilot.
+
+### Fixed
+
+- On Windows, closing the detail popup while it is refreshing no longer leaves the spinning refresh icon running in the hidden window, where it kept the graphics card busy until you opened the popup again.
+- "Test event commands" now sends 100% as the usage before the reset, so a reset command that only runs when the limit was reached can be tested from the menu.
+
 ## [0.4.0] - 2026-12-22
 
 Brings over the changes of Usage Monitor for Claude 1.23.0 to 1.28.0 that apply to Copilot.

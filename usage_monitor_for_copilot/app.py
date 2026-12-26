@@ -254,7 +254,7 @@ class UsageMonitorForCopilot:
             'USAGE_MONITOR_EVENT': 'reset',
             'USAGE_MONITOR_VARIANT': 'premium_interactions',
             'USAGE_MONITOR_UTILIZATION': '0',
-            'USAGE_MONITOR_PREV_UTILIZATION': '95',
+            'USAGE_MONITOR_PREV_UTILIZATION': '100',
             'USAGE_MONITOR_UTILIZATION_PREMIUM_INTERACTIONS': '0',
             'USAGE_MONITOR_RESETS_AT': '',
             'USAGE_MONITOR_TITLE': T['notify_reset_title'],

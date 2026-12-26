@@ -2204,7 +2204,7 @@ class TestTestEventCommands(unittest.TestCase):
         self.assertEqual(env['USAGE_MONITOR_EVENT'], 'reset')
         self.assertEqual(env['USAGE_MONITOR_VARIANT'], 'premium_interactions')
         self.assertEqual(env['USAGE_MONITOR_UTILIZATION'], '0')
-        self.assertEqual(env['USAGE_MONITOR_PREV_UTILIZATION'], '95')
+        self.assertEqual(env['USAGE_MONITOR_PREV_UTILIZATION'], '100')
         self.assertEqual(env['USAGE_MONITOR_UTILIZATION_PREMIUM_INTERACTIONS'], '0')
         # Test-menu sample data intentionally omits the derived monthly boundary.
         self.assertEqual(env['USAGE_MONITOR_RESETS_AT'], '')
